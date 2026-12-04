@@ -1,5 +1,19 @@
 #!/usr/bin/env python3
-"""Generate maximum-error and terminal steady-state experiment metrics."""
+# 功能：汇总逐车运动、速度跟踪及 bearing 最大误差/终端稳态指标，并生成静态分析图。
+#       另生成独立轨迹图；subspace 记录使用现有归一化误差 CSV 绘制全局 RMS 和逐边误差。
+# 输入：RUN_DIR/trajectory.csv；按记录类型读取 bearing_edges.csv，或
+#       subspace_summary.csv、subspace_edges.csv。
+# 使用：在 swarm_lab/ 下执行，RUN_DIR 替换为实际实验记录目录。
+#   python3 tools/postprocess.py RUN_DIR
+#   python3 tools/postprocess.py RUN_DIR --steady-tail-percent 20 --steady-tolerance-percent 5
+#   python3 tools/postprocess.py RUN_DIR --max-time-s 12
+# 参数：--steady-tail-percent 为尾段稳态估计比例，默认 20%；
+#       --steady-tolerance-percent 为相对稳态容差，默认 5%，两个比例范围均为 (0, 100]；
+#       --max-time-s 仅截取绘图时间范围，analysis.json 统计仍使用完整记录。
+# 输出：默认在 RUN_DIR 写入 analysis.json、analysis.png、trajectory.png；
+#       subspace 另有 edge_error.png，独立轨迹图绘制各车路径及起终点。
+#       --help 查看完整参数。
+"""Generate experiment metrics, error plots, and standalone XY trajectories."""
 
 from __future__ import annotations
 
@@ -29,13 +43,13 @@ def _percentage(value: str) -> float:
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Post-process vehicle trajectories and directed-edge bearing errors"
+            "Plot static vehicle trajectories and post-process bearing or subspace records"
         )
     )
     parser.add_argument(
         "run_directory",
         type=Path,
-        help="directory containing trajectory.csv and bearing_edges.csv",
+        help="directory containing trajectory.csv and optional edge-error records",
     )
     parser.add_argument(
         "--steady-tail-percent",
@@ -500,13 +514,10 @@ def _plot(
         # Allow vertical space for the enlarged constraint-error label.
         figure, axes = plt.subplots(1, 1, figsize=(10, 9), squeeze=False)
         axis = axes[0][0]
-        valid_rows = [
-            row for row in subspace_summary
-            if isfinite(row.get("subspace_edge_rms", float("nan")))
-        ]
+        # Empty active graphs remain gaps in the RMS curve.
         axis.plot(
-            [row["time_s"] for row in valid_rows],
-            [row["subspace_edge_rms"] for row in valid_rows],
+            [row["time_s"] for row in subspace_summary],
+            [row.get("subspace_edge_rms", float("nan")) for row in subspace_summary],
             color="black",
             linewidth=2.0,
         )
@@ -705,6 +716,12 @@ def main() -> None:
         metrics,
         max_time_s=args.max_time_s,
     )
+    if __package__:
+        from .plot_trajectory import plot_trajectory
+    else:
+        from plot_trajectory import plot_trajectory
+
+    plot_trajectory(run_directory, max_time_s=args.max_time_s)
     print("analysis | %s" % run_directory)
 
 

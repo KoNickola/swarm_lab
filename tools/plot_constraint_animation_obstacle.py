@@ -1,4 +1,17 @@
 #!/usr/bin/env python3
+# 功能：生成带固定场地障碍标注的二维约束动画，显示当前约束边、仿射辅助线及闭合区域。
+# 输入：RUN_DIR/trajectory.csv、metadata.json；切换实验还需 subspace_topology.jsonl。
+# 使用：在 swarm_lab/ 下执行，RUN_DIR 替换为实际实验记录目录。
+#   python3 tools/plot_constraint_animation_obstacle.py RUN_DIR --fps 20
+#   python3 tools/plot_constraint_animation_obstacle.py RUN_DIR --output figures/constraints_obstacle.gif
+#   python3 tools/plot_constraint_animation_obstacle.py RUN_DIR --obstacle-rectangle 0.3 0.2 0.7 0.6
+# 参数：--output 指定 .gif 文件；--fps 默认 20，范围 (0, 50]；--dpi 默认 180；
+#       --obstacle-rectangle XMIN YMIN XMAX YMAX 可重复传入，替换默认矩形集合，单位为米。
+# 场地：默认两个矩形为 (0.30, 0.20, 0.70, 0.60)、(1.25, 1.20, 1.65, 1.60)；
+#       x/y 轴上限固定为 AXIS_UPPER_BOUND=2.5，图形仅用于离线标注。
+# 输出：默认 RUN_DIR/trajectory_constraints.gif，与普通约束动画同名；
+#       同时保留两个版本时，通过 --output 分别指定输出文件。
+# 播放：位置按实验时间插值，拓扑按实际事件切换；--help 查看完整参数。
 """Render recorded planar motion with constraint edges and enclosed regions."""
 
 from __future__ import annotations
@@ -20,9 +33,11 @@ import numpy as np
 if __package__:
     from .animation_frames import animation_timing, save_timed_gif
     from .plot_trajectory_animation import _build_frames, _read_vehicle_samples
+    from .topology_playback import TopologyPlayback
 else:
     from animation_frames import animation_timing, save_timed_gif
     from plot_trajectory_animation import _build_frames, _read_vehicle_samples
+    from topology_playback import TopologyPlayback
 
 
 TOLERANCE = 1e-9
@@ -236,7 +251,12 @@ def plot_constraint_animation(
     if len(frames) < 2:
         raise ValueError("trajectory.csv must contain at least two time steps")
     edges = _read_edges(run_directory / "metadata.json", set(vehicles))
-    cycles = _constraint_cycles(edges)
+    topology = TopologyPlayback(run_directory, edges)
+    cycles_by_topology = {
+        active: _constraint_cycles([
+            edge for edge in edges if frozenset((edge.source, edge.target)) in active
+        ]) for active in topology.constraint_edge_sets
+    }
     output_path = (output_path or run_directory / "trajectory_constraints.gif").resolve()
     if output_path.suffix.lower() != ".gif":
         raise ValueError("output path must end in .gif")
@@ -331,10 +351,12 @@ def plot_constraint_animation(
 
     def update(frame_index):
         time_s, positions = frames[frame_index]
-        region.set_path(_region_path(cycles, positions))
+        active = topology.constraint_pairs(time_s)
+        region.set_path(_region_path(cycles_by_topology[active], positions))
         offset_lines = []
         for edge, connection, guides, dimension_artists in edge_artists:
-            visible = edge.source in positions and edge.target in positions
+            visible = (frozenset((edge.source, edge.target)) in active
+                       and edge.source in positions and edge.target in positions)
             for artist in [connection, *guides, *dimension_artists]:
                 if artist is not None:
                     artist.set_visible(visible)

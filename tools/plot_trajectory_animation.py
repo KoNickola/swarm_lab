@@ -1,4 +1,16 @@
 #!/usr/bin/env python3
+# 功能：根据实测二维位置生成车辆运动动画，显示当前节点位置，不累积历史轨迹。
+# 输入：实验目录中的 trajectory.csv，包含 time_s、vehicle_id、x_m、y_m 列。
+# 使用：在 swarm_lab/ 下执行，RUN_DIR 替换为实际实验记录目录。
+#   python3 tools/plot_trajectory_animation.py RUN_DIR
+#   python3 tools/plot_trajectory_animation.py RUN_DIR --output figures/trajectory.gif --fps 20
+#   python3 tools/plot_trajectory_animation.py RUN_DIR --obstacle-rectangle 0.3 0.2 0.7 0.6
+# 参数：--output 指定输出文件；--fps 默认 20，范围 (0, 50]；--dpi 默认 180；
+#       --obstacle-rectangle XMIN YMIN XMAX YMAX 指定一个固定矩形，单位为米。
+# 障碍标注：仅在显式指定 --obstacle-rectangle 时绘制固定矩形。
+# 输出：默认 RUN_DIR/trajectory_animation.mp4，FFmpeg 编码失败时回退为同名 GIF；
+#       --output 使用 .gif 后缀时直接输出 GIF，不调用 FFmpeg。
+# 播放：按实验时间插值位置，改变帧率不改变播放速度；--help 查看完整参数。
 """Animate vehicle motion from a recorded trajectory.csv file.
 
 The animation shows only the current position of each vehicle at each time step,
@@ -29,7 +41,6 @@ else:
 
 Sample = Tuple[float, float, float]
 VehicleSamples = DefaultDict[str, List[Sample]]
-OBSTACLE_VEHICLE_IDS = ("car1", "car3", "car5", "car6")
 
 
 def _positive_float(value: str) -> float:
@@ -71,7 +82,7 @@ def _parse_args() -> argparse.Namespace:
         nargs=4,
         type=float,
         metavar=("XMIN", "YMIN", "XMAX", "YMAX"),
-        help="fixed obstacle rectangle in world coordinates",
+        help="fixed obstacle rectangle in world coordinates; omitted by default",
     )
     return parser.parse_args()
 
@@ -143,22 +154,6 @@ def _build_frames(vehicles: VehicleSamples, frame_times=None) -> List[Tuple[floa
 
 def _default_output_path(run_directory: Path) -> Path:
     return run_directory / "trajectory_animation.mp4"
-
-
-def _ordered_obstacle_vertices(
-    positions: Dict[str, Tuple[float, float]],
-) -> List[Tuple[float, float]]:
-    """Return the four obstacle points in perimeter order."""
-
-    points = [positions[vehicle_id] for vehicle_id in OBSTACLE_VEHICLE_IDS]
-    center_x = sum(point[0] for point in points) / len(points)
-    center_y = sum(point[1] for point in points) / len(points)
-    from math import atan2
-
-    return sorted(
-        points,
-        key=lambda point: atan2(point[1] - center_y, point[0] - center_x),
-    )
 
 
 def plot_trajectory_animation(
@@ -293,9 +288,6 @@ def plot_trajectory_animation(
                 text_handles[vehicle_id].set_visible(False)
         if fixed_obstacle_vertices is not None:
             obstacle_patch.set_xy(fixed_obstacle_vertices)
-            obstacle_patch.set_visible(True)
-        elif all(vehicle_id in positions for vehicle_id in OBSTACLE_VEHICLE_IDS):
-            obstacle_patch.set_xy(_ordered_obstacle_vertices(positions))
             obstacle_patch.set_visible(True)
         else:
             obstacle_patch.set_visible(False)

@@ -1,4 +1,13 @@
 #!/usr/bin/env python3
+# 功能：按车辆分别绘制目标/实测速度和目标航向/实测 yaw，保存独立 PNG。
+# 输入：实验目录中的 trajectory.csv；速度使用 m/s，航向由弧度转为度，不展开角度跳变。
+# 使用：在 swarm_lab/ 下执行，RUN_DIR 替换为实际实验记录目录。
+#   python3 tools/plot_speed_tracking.py RUN_DIR
+#   python3 tools/plot_speed_tracking.py RUN_DIR --output-directory figures/speed
+#   python3 tools/plot_speed_tracking.py RUN_DIR --angle-output-directory figures/heading --dpi 200
+# 参数：--output-directory 指定速度图目录；--angle-output-directory 指定航向图目录；
+#       --dpi 为正整数，默认 160；--help 查看完整参数。
+# 输出：默认 RUN_DIR/speed_tracking/<车辆ID>.png、RUN_DIR/angle_tracking/<车辆ID>.png。
 """Save separate speed and heading tracking plots for each recorded vehicle."""
 
 from __future__ import annotations

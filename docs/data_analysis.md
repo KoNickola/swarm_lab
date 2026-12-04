@@ -2,11 +2,28 @@
 
 [返回项目首页](../README.md) · [控制与配置参考](control_reference.md)
 
-所有命令从仓库根目录执行，`runs/<运行目录>` 需替换为实际记录目录。
+所有命令从仓库根目录执行，`runs/<实验名>/<运行目录>` 需替换为实际单次记录目录。
+`<实验名>` 为 `CONFIG.name`，同名实验的多次运行归入同一分组；
+分析工具的输入仍是包含 `trajectory.csv` 的运行目录。
+
+Subspace 切换实验的 `subspace_edges.csv` 增加 `active` 标记，停用边的残差和
+误差留空；`subspace_summary.csv` 的 RMS 只统计启用且指标有效的边。
+汇总中的 `total_edges` 是候选边总数，`active_edges` 是当前拓扑启用数，
+`valid_edges` 是其中可计算归一化误差的边数。两表的 `control_time_s` 为有效
+控制时间，`topology_stage` 为从零开始的阶段索引；静态拓扑的阶段索引为空。
+全部边停用或指标无效时，RMS 留空，静态图和误差动画均保留曲线断点。
+
+切换实验另有 `subspace_topology.jsonl`，保存初始拓扑及实际应用的阶段变化，
+事件不受 CSV 记录频率限制。`time_s` 对齐轨迹播放时间，`control_time_s` 对齐
+切换时间表；动捕丢失停车期间二者可能存在差值。普通版及带场地障碍标注版
+约束动画均按事件切换边、仿射辅助线和闭合区域，不对拓扑变化插值。
+新记录的事件包含 `edge_matrices`，逐边 CSV 包含实际矩阵维度和 `matrix_xx` 至
+`matrix_zz`。约束动画排除零矩阵边的约束线及相关闭合区域；通信边启用状态仍保持为真。
+历史静态记录无需事件文件；配置包含切换时间表时，动画要求相应事件文件存在。
 
 ## 实验数据
 
-默认每次记录会在 `runs/<实验名>_<时间戳>/` 下生成：
+默认每次记录会在 `runs/<实验名>/<实验名>_<时间戳>/` 下生成：
 
 - `metadata.json`：实验配置和参数快照。
 - `trajectory.csv`：车辆位置、速度、目标速度、执行器控制量、轮速指令和发送状态。
@@ -25,7 +42,7 @@ theta_ij = atan2(||g_ij_desired x g_ij_actual||,
 后处理命令：
 
 ```bash
-python3 tools/postprocess.py runs/<运行目录>
+python3 tools/postprocess.py runs/<实验名>/<运行目录>
 ```
 
 默认使用每个误差序列最后 `20%` 的观测帧估计稳态误差。估计值为尾段内
@@ -42,7 +59,7 @@ python3 tools/postprocess.py runs/<运行目录>
 尾段比例和相对容差可通过命令行调整：
 
 ```bash
-python3 tools/postprocess.py runs/<运行目录> \
+python3 tools/postprocess.py runs/<实验名>/<运行目录> \
   --steady-tail-percent 20 \
   --steady-tolerance-percent 5
 ```
@@ -77,11 +94,37 @@ global_error = sqrt(edge_1_error^2 + ... + edge_n_error^2)
 - subspace 实验同时生成 `edge_error.png`：将 `subspace_edges.csv` 中所有
   无向边的 `normalized_error` 绘制在同一坐标轴，图例标识源车和目标车，
   无效样本显示为断点。纵轴范围为 0–1，时间范围沿用 `--max-time-s`。
+- `trajectory.png`：独立的二维静态轨迹图，适用于 subspace 和 bearing。
+  每车使用不同颜色，空心圆标记起点、叉号标记终点，坐标单位为米，x/y 等比例。
+  Switch 实验存在 `subspace_topology.jsonl` 时，用实心小圆点标记各车网络切换位置，
+  图例为 `Topology switch`；首次配置不添加切换点，边集合或实际矩阵变化都会添加标记。
+  使用原始实测样本按时间连接，不绘制网络边；不改变 `analysis.png` 的内容。
+
+仅生成静态轨迹图时，无需运行完整后处理：
+
+```bash
+python3 tools/plot_trajectory.py runs/<实验名>/<运行目录>
+python3 tools/plot_trajectory.py runs/<实验名>/<运行目录> --max-time-s 8 --dpi 200
+python3 tools/plot_trajectory.py runs/<实验名>/<运行目录> --output figures/trajectory.svg
+```
+
+该脚本只需 `trajectory.csv` 中的 `time_s`、`vehicle_id`、`x_m`、`y_m`，
+不依赖误差 CSV、配置快照或 ROS。默认输出 `runs/<实验名>/<运行目录>/trajectory.png`，
+`--output` 指定其他路径及 Matplotlib 支持的图像格式，`--dpi` 默认为 `160`。
+`--max-time-s` 保留指定秒数及以前的样本，各车终点按截取后的最后一个样本确定；
+整个区间没有样本时报错。完整后处理也生成此图，时间截取规则相同，统计仍使用完整记录。
+
+切换点使用事件日志的 `time_s` 对齐实测轨迹，不使用可能在动捕丢失期间冻结的
+`control_time_s`，也不按配置中的预设时间猜测。事件落在相邻两帧之间时，对位置做
+线性插值；仅标记每车已绘制样本时间范围内的事件，不对首帧之前或末帧之后的位置外推。
+`--max-time-s` 截取后也遵循这个范围。缺少事件文件时保留普通静态轨迹图。
+新事件的 `edge_matrices` 用于识别边集合不变的矩阵权切换；历史事件没有该字段时，
+仍按边集合变化识别切换点。
 
 subspace 两张误差图可分别生成随时间逐步展开的 GIF：
 
 ```bash
-python3 tools/plot_error_animation.py runs/<运行目录> --fps 20
+python3 tools/plot_error_animation.py runs/<实验名>/<运行目录> --fps 20
 ```
 
 输出 `analysis.gif`（整体 RMS）和 `edge_error.gif`（逐边误差），读取与
@@ -101,11 +144,11 @@ python3 tools/plot_error_animation.py runs/<运行目录> --fps 20
 逐车生成独立速度和航向跟踪图：
 
 ```bash
-python3 tools/plot_speed_tracking.py runs/<运行目录>
+python3 tools/plot_speed_tracking.py runs/<实验名>/<运行目录>
 ```
 
-默认分别在 `runs/<运行目录>/speed_tracking/` 和
-`runs/<运行目录>/angle_tracking/` 下生成 `car1.png`、`car2.png` 等文件。
+默认分别在 `runs/<实验名>/<运行目录>/speed_tracking/` 和
+`runs/<实验名>/<运行目录>/angle_tracking/` 下生成 `car1.png`、`car2.png` 等文件。
 速度图绘制对应车辆的 `target_speed_mps` 和 `measured_speed_mps`；航向图
 将 `target_heading_rad` 和动捕 `yaw_rad` 直接换算为度，不展开 `-π` 到
 `π` 边界处的跳变。不同车辆不会画在同一个 Figure 中，速度与航向也使用
@@ -117,7 +160,7 @@ python3 tools/plot_speed_tracking.py runs/<运行目录>
 约束边 GIF（从 `trajectory.csv` 和 `metadata.json` 读取实际位置及实验拓扑）：
 
 ```bash
-python3 tools/plot_constraint_animation.py runs/<运行目录> --fps 20
+python3 tools/plot_constraint_animation.py runs/<实验名>/<运行目录> --fps 20
 ```
 
 默认生成横向紧凑布局的 `trajectory_constraints.gif`，标题按构型或约束内容
@@ -153,12 +196,14 @@ seven 实车画面中的单个障碍物来自原四角测量点的外接矩形�
 ## 普通轨迹动画与障碍物标注
 
 ```bash
-python3 tools/plot_trajectory_animation.py runs/<运行目录> --fps 20
-python3 tools/plot_constraint_animation_obstacle.py runs/<运行目录> --fps 20
+python3 tools/plot_trajectory_animation.py runs/<实验名>/<运行目录> --fps 20
+python3 tools/plot_constraint_animation_obstacle.py runs/<实验名>/<运行目录> --fps 20
 ```
 
 普通轨迹动画默认尝试用 FFmpeg 输出 `trajectory_animation.mp4`；
-编码失败时自动回退为同名 GIF。通过 `--output runs/<运行目录>/trajectory_animation.gif` 可生成 GIF。
+编码失败时自动回退为同名 GIF。通过 `--output runs/<实验名>/<运行目录>/trajectory_animation.gif` 可生成 GIF。
+普通轨迹动画默认不填充车辆围成的区域；仅在显式传入
+`--obstacle-rectangle XMIN YMIN XMAX YMAX` 时绘制固定矩形障碍标注。
 `plot_constraint_animation_obstacle.py` 是带固定场地图形的展示脚本，
 其图形用于离线标注，不参与实车控制或配置中的避障计算。
 各工具的完整选项通过 `python3 tools/<脚本名>.py --help` 查看。

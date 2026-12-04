@@ -1,4 +1,15 @@
 #!/usr/bin/env python3
+# 功能：生成 subspace 全局归一化边误差 RMS 和逐边归一化误差的动态曲线。
+# 输入：RUN_DIR/subspace_summary.csv、subspace_edges.csv；仅适用于 subspace 记录。
+# 使用：在 swarm_lab/ 下执行，RUN_DIR 替换为实际实验记录目录。
+#   python3 tools/plot_error_animation.py RUN_DIR --fps 20
+#   python3 tools/plot_error_animation.py RUN_DIR --output-directory figures/errors --dpi 160
+#   python3 tools/plot_error_animation.py RUN_DIR --max-time-s 12
+# 参数：--output-directory 指定输出目录，默认 RUN_DIR；--dpi 默认 160；
+#       --fps 默认 20，范围 (0, 50]；--max-time-s 保留指定秒数及以前的样本。
+# 输出：analysis.gif（全局 RMS）、edge_error.gif（逐边误差）。
+# 播放：按实验时间展开曲线，停用边和无效样本保留断点；纵轴固定为 0–1。
+#       改变帧率不改变播放速度；--help 查看完整参数。
 """Animate the two subspace error plots using recorded sample intervals."""
 
 from __future__ import annotations
@@ -35,9 +46,8 @@ def _read_errors(run_directory: Path, max_time_s: float | None):
             continue
         times.add(time_s)
         value = row.get("subspace_edge_rms", float("nan"))
-        # The static RMS plot omits nonfinite samples before drawing the line.
-        if isfinite(value):
-            rms.append((time_s, value))
+        # Empty active graphs remain gaps in both static and animated curves.
+        rms.append((time_s, value if isfinite(value) else float("nan")))
     if not times:
         raise ValueError("subspace_summary.csv contains no samples in the selected range")
     edges = defaultdict(list)

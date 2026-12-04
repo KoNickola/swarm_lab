@@ -27,11 +27,13 @@ def _project_root() -> Path:
 
 
 def _run_directory(root: str, experiment_name: str) -> Path:
+    """Group timestamped run directories by experiment configuration name."""
+
     root_path = Path(root)
     if not root_path.is_absolute():
         root_path = _project_root() / root_path
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    return root_path / (experiment_name + "_" + timestamp)
+    return root_path / experiment_name / (experiment_name + "_" + timestamp)
 
 
 def _metadata_value(value: Any) -> Any:
