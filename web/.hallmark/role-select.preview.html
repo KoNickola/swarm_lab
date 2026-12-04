@@ -1,0 +1,50 @@
+<!doctype html>
+<!-- Hallmark · pre-emit critique: P4 H4 E4 S5 R5 V4 -->
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>机器人角色 · 控件状态预览</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <link rel="stylesheet" href="/tokens.css" />
+    <link rel="stylesheet" href="/src/hallmark.css" />
+    <style>
+      main { max-width: 32rem; margin: var(--space-lg) auto; padding: var(--space-md); }
+      section { margin-block: var(--space-lg); }
+      h1 { font-size: var(--text-lg); }
+      h2 { font-size: var(--text-base); font-weight: 400; }
+    </style>
+  </head>
+  <body>
+    <main class="real-configuration">
+      <h1>机器人角色 · 控件状态</h1>
+      <p class="field-help">独立样式预览，不连接 bridge，不提交配置。</p>
+      <div id="states"></div>
+    </main>
+    <script type="module">
+      const states = [
+        ["默认", "", "", "选择 Leader 或 Follower。"],
+        ["悬停", "is-hover", "", "鼠标悬停。"],
+        ["键盘焦点", "is-focus", "", "焦点环不改变控件尺寸。"],
+        ["按下", "is-active", "", "按下选择框。"],
+        ["禁用", "", "disabled", "设备已连接，修改前请先断开。"],
+        ["处理中", "", 'disabled data-state="loading" aria-busy="true"', "正在应用配置…"],
+        ["错误", "", 'aria-invalid="true"', "角色掩码无效，请检查完整真实配置 JSON。"],
+        ["已应用", "", 'data-state="success"', "当前配置已生效。"],
+      ];
+      document.querySelector("#states").innerHTML = states.map(([title, cls, attrs, help], i) => `
+        <section>
+          <h2>${title}</h2>
+          <label class="field real-role-field">
+            <span>car3 · 机器人角色</span>
+            <select class="${cls}" ${attrs} aria-describedby="help-${i}">
+              <option value="leader">Leader · 领航</option>
+              <option value="follower">Follower · 跟随</option>
+            </select>
+          </label>
+          <p class="field-help" id="help-${i}">${help}</p>
+        </section>
+      `).join("");
+    </script>
+  </body>
+</html>

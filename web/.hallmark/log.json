@@ -1,0 +1,18 @@
+[
+  {
+    "date": "2026-10-16",
+    "macrostructure": "Workbench",
+    "theme": "Terminal — existing dark/mint system",
+    "genre": "modern-minimal",
+    "nav": "N3 Side rail",
+    "footer": "Ft2 Inline rule",
+    "enrichment": "none — functional map only",
+    "brief": "Swarm Lab Chinese experiment console; map-led, flat fleet rows, unified telemetry, persistent draft actions",
+    "preserved": [
+      "React component boundaries",
+      "local-only simulation",
+      "existing motion and storage",
+      "dark/mint identity"
+    ]
+  }
+]

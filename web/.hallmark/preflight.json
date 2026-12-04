@@ -1,0 +1,21 @@
+{
+  "date": "2026-10-16",
+  "scope": "single-page frontend console",
+  "framework": "React 19 / TypeScript / Vite / Three.js",
+  "font": {
+    "source": "src/styles.css:1",
+    "preserved": "local Noto Sans SC",
+    "introduced": "local JetBrains Mono; actual weight-700 UI subset"
+  },
+  "palette": {
+    "source": "src/styles.css:8",
+    "preserved": "dark surfaces and mint accent",
+    "introduced": "named OKLCH tokens"
+  },
+  "motion": "no motion library; functional simulation preserved",
+  "spacing": "introduce named 4px scale",
+  "audience": "laboratory operators",
+  "task": "observe simulated rigid bodies and configure a local experiment draft",
+  "tone": "technical, quiet, instrument-oriented",
+  "boundaries": "no simulation, algorithm, ROS, storage, or existing experiment changes"
+}

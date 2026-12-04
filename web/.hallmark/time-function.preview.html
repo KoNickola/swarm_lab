@@ -1,0 +1,51 @@
+<!doctype html>
+<!-- Hallmark · pre-emit critique: P4 H4 E4 S5 R5 V4 -->
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>时间函数 · 控件状态预览</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <link rel="stylesheet" href="/tokens.css" />
+    <link rel="stylesheet" href="/src/hallmark.css" />
+    <style>
+      main { max-width: 32rem; margin: var(--space-lg) auto; padding: var(--space-md); }
+      section { margin-block: var(--space-lg); }
+      h1 { font-size: var(--text-lg); font-weight: 400; }
+      h2 { font-size: var(--text-base); font-weight: 400; }
+      input.is-hover { border-color: var(--color-accent); }
+      input.is-focus { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+      input.is-active { border-color: var(--color-accent); }
+      input[data-state="success"] { border-color: var(--color-accent); }
+    </style>
+  </head>
+  <body>
+    <main class="real-configuration task-motion-editor">
+      <h1>时间函数 · 控件状态</h1>
+      <p class="field-help">独立样式预览，不连接 bridge，不提交配置。</p>
+      <div id="states"></div>
+    </main>
+    <script type="module">
+      const states = [
+        ["默认", "", "", "5", "以实验有效控制时间计时。"],
+        ["悬停", "is-hover", "", "5", "开始时间非负。"],
+        ["键盘焦点", "is-focus", "", "5", "焦点环不改变控件尺寸。"],
+        ["输入", "is-active", "", "6", "修改随实验配置统一应用。"],
+        ["禁用", "", "disabled", "5", "设备已连接，修改前请先断开。"],
+        ["处理中", "", 'disabled data-state="loading" aria-busy="true"', "5", "正在校验并应用配置…"],
+        ["错误", "", 'aria-invalid="true"', "-1", "时间段开始时间不能为负数。"],
+        ["已应用", "", 'data-state="success"', "5", "时间函数配置已生效。"],
+      ];
+      document.querySelector("#states").innerHTML = states.map(([title, cls, attrs, value, help], i) => `
+        <section>
+          <h2>${title}</h2>
+          <label class="field real-parameter-field">
+            <span>时间段开始 / s</span>
+            <input type="number" class="${cls}" ${attrs} value="${value}" aria-describedby="help-${i}" />
+          </label>
+          <p class="field-help" id="help-${i}">${help}</p>
+        </section>
+      `).join("");
+    </script>
+  </body>
+</html>
