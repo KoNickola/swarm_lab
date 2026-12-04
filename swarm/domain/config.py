@@ -172,8 +172,24 @@ class SubspaceEdgeConfig:
 
 
 @dataclass(frozen=True)
+class SubspaceTopologyStageConfig:
+    """Active pairs and matrix overrides from one control-time boundary onward."""
+
+    start_s: float
+    active_edges: Tuple[Tuple[str, str], ...]
+    # Only matrix construction fields are used; candidate biases stay unchanged.
+    edge_overrides: Tuple[SubspaceEdgeConfig, ...] = ()
+
+
+@dataclass(frozen=True)
 class SubspaceTopologyConfig:
+    """Candidate constraints, scheduled weights, and a common row subspace."""
+
     edges: Tuple[SubspaceEdgeConfig, ...] = ()
+    stages: Tuple[SubspaceTopologyStageConfig, ...] = ()
+    repeat_period_s: Optional[float] = None
+    # Basis columns span a subspace contained in every base and stage row space.
+    common_row_basis: Optional[Sequence[Sequence[float]]] = None
 
 
 @dataclass(frozen=True)

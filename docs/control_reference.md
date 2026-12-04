@@ -327,16 +327,47 @@ x 方向受约束。`matrix`、`free_direction` 和 `expected_points` 至少提�
 ```text
 r_ij = p_j - p_i
 epsilon_ij = A_ij (r_ij - b_ij)
-u_i = k sum_j epsilon_ij + Z_i w(t)
+u_i = k sum_j a_ij(t) epsilon_ij + Z_i w(t)
 
 e_ij = || (A_ij / ||A_ij||_2) ((r_ij-b_ij) / ||r_ij||_2) ||_2
 edge_rms = sqrt(sum_valid_edges(e_ij**2) / valid_edge_count)
 ```
 
 矩阵范数为谱范数，向量范数为欧氏范数。控制反馈直接求和，不取邻居平均；
+`a_ij(t)` 是无向边的二值启用标记，同步作用于两个端点；静态拓扑恒为 1。
+偏置保持固定；基础矩阵权和各阶段覆盖矩阵在初始化时构造，切换时选择对应权重。
 归一化仅用于性能指标。所有有效无向边等权统计一次。非零偏置下误差可大于 1，
 不截断。零矩阵、相对距离不超过 `1e-9 m`、端点状态缺失或无效的边不参与 RMS；
 无有效边时值为 `None`，终端和 CSV 显示空值。重合位置的边仍参与原始偏置反馈。
+
+### 预设拓扑切换
+
+`SubspaceTopologyConfig(edges, stages=(), repeat_period_s=None, common_row_basis=None)` 的 `edges` 保存
+候选边全集。每个阶段使用 `SubspaceTopologyStageConfig(start_s, active_edges)`，
+`active_edges` 为无向车辆 ID 对，顺序可与候选边相反。非空时间表从 0 开始，
+阶段时间有限、非负且严格递增，区间左闭右开；空阶段允许暂停全部编队反馈，
+任务输入仍按原流程执行。停用边不参与反馈或 RMS，记录原因 `inactive_topology`。
+
+无重复周期时最后阶段持续生效；周期必须有限且大于最后阶段开始时间。
+空时间表启用全部边，不能设置周期。每步在反馈前按已有有效控制时间选择阶段；
+较大的 `dt` 跨越多个边界时直接使用当前阶段，不补算未执行的中间阶段。
+默认动捕丢失停车期间冻结，`reset()` 使阶段和任务时间一起归零。
+若关闭动捕丢失停车，计时沿用现有规则：只要至少一辆车状态有效便继续累计。
+
+阶段可通过 `edge_overrides` 中的 `SubspaceEdgeConfig` 覆盖启用边的矩阵构造参数，
+不可修改偏置；未覆盖的边直接使用基础矩阵，各阶段不继承前一阶段的覆盖。
+使用覆盖时必须显式提供公共行空间基 `C=common_row_basis`，其列有限、非空且线性无关。
+所有基础矩阵及覆盖矩阵须对称半正定，且 `span(C) ⊆ row(A)`。
+基先正交化；通过 SVD 提取奇异值大于 `1e-9` 的行空间基，检查正交投影残差不超过 `1e-9`。
+该条件只约束行空间，不要求 `A C=C`；矩阵权的非零特征值可以变化。
+例如二维 `C=((1,),(-2,))`，基础矩阵 `((0.2,-0.4),(-0.4,0.8))` 的行空间恰为该直线，
+零空间为 `span{(2,1)}`；切换为单位矩阵后行空间扩展为 `R²`，零空间缩为 `{0}`。
+零偏置单位矩阵边约束两车位置重合，并正常参与原始反馈与有效边误差统计。
+
+全部候选边仍执行原有偏置共同可行性和任务模态校验；使用覆盖的阶段还检查启用边的
+实际偏置可行性及 `A_ij(Z_j-Z_i)=0`，任务模态不会随拓扑改变而重新投影。
+切换实验和配置设计步骤见
+[实验配置说明](../configs/README.md#如何设计实验配置)。
 
 `SubspaceControlConfig.k` 默认 1.0，必须有限且为正；`modes` 默认 `None`。
 推荐使用按模式分组的写法：每个外层元素是一个模式，内部按 `vehicle_ids`
@@ -380,6 +411,15 @@ NumPy 用于配置矩阵校验及计算，配置数组使用元组以支持 meta
 终端与实时轨迹标题显示边 RMS。记录期间新增 `subspace_edges.csv`（原始相对位置、
 偏置、残差、矩阵谱范数、归一化误差及无效原因）和 `subspace_summary.csv`
 （RMS、有效边数、总边数）；沿用遥测记录频率，bearing 实验不生成这些文件。
+逐边表增加 `active`，两表增加 `control_time_s`、`topology_stage`；汇总表的
+`active_edges` 统计拓扑启用数，`valid_edges` 统计其中指标有效数，`total_edges`
+保持候选边总数。停用边仍有记录行，残差和误差为空。
+逐边表保存实际矩阵维度 `matrix_dimension` 及 `matrix_xx` 至 `matrix_zz`，
+二维矩阵超出维度的分量为空。
+切换实验另生成 `subspace_topology.jsonl`，在首次控制帧及阶段变化时记录实际
+时间、控制时间、阶段索引和启用边。事件不受 CSV 采样频率限制，索引从零开始。
+新事件还保存 `edge_matrices`，包含全部启用边的实际矩阵；历史事件没有该字段时，
+离线工具沿用原有静态矩阵行为。
 原有轨迹和 bearing CSV 格式兼容，subspace 不生成 bearing 边样本。
 
 三车和七车配置分别通过 `--config subspace_triangle` 与

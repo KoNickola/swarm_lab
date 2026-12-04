@@ -34,9 +34,161 @@ python3 run_experiment.py --config bearing_eight
 `bearing_based` 模式还把拓扑向量的模长作为期望相对距离。
 
 配置文件通常采用 `<算法>_<名字或备注>.py` 命名。`--config` 选择模块名，
-`CONFIG.name` 用于记录目录前缀。`flyingwing` 使用 `subspace` 算法；
-四个 `subspace_two_*` 模块共用 `CONFIG.name="subspace_two"`。
+`CONFIG.name` 用于记录分组及运行目录前缀，路径为 `runs/<CONFIG.name>/<CONFIG.name>_<时间戳>/`。
+`flyingwing` 使用 `subspace` 算法；四个 `subspace_two_*` 模块共用
+`CONFIG.name="subspace_two"`，记录统一归入 `runs/subspace_two/`。
+拓扑切换实验采用 `switch_subspace_<名字>.py` 命名，算法字段仍为 `subspace`。
 运行时通过 `python3 run_experiment.py --config bearing_six` 选择配置。
+
+## 如何设计实验配置
+
+每个模块导出一个 `ExperimentConfig` 实例 `CONFIG`。可复制
+[`switch_subspace_four_line.py`](switch_subspace_four_line.py) 作为完整四车模板，
+修改文件名时同步修改 `CONFIG.name`；旧实验配置无需随之修改。
+
+1. **选择算法与车辆。** Subspace 使用 `algorithm="subspace"`，地面车采用
+   `control_space="planar_xy"`；`vehicles` 列出实际动捕 ID、平台和 UDP 地址。
+   后续任务模态中的车辆顺序必须与此元组一致，`leader_target_velocities={}`。
+2. **定义目标子空间。** 每条无向候选边只配置一次。使用 `free_direction=v`
+   允许相对位移沿 `span{v}` 变化，系统生成 `A=I-vvᵀ/(vᵀv)`；
+   也可提供对称半正定 `matrix`，或通过 `expected_points` 的点差定义方向。
+   同时提供时优先级为 `matrix`、`free_direction`、`expected_points`。
+3. **选择偏置。** 默认 `bias=0`，约束为 `A(p_target-p_source-bias)=0`。
+   非零偏置定义平移后的相对约束，只约束 `A bias`。所有候选边的偏置必须共同可行。
+   自由方向不规定正负朝向，不能用于固定车间距离或车辆顺序。
+4. **定义拓扑时间表。** `edges` 是整个实验可能启用边的并集，提供基础矩阵权和固定偏置。
+   `stages` 中每个 `SubspaceTopologyStageConfig(start_s, active_edges)` 给出从该时刻
+   起启用的无向端点对；可以反向引用，但不能重复或引用候选集合之外的边。
+   非空时间表从零开始，时间有限且严格递增；阶段左闭右开，允许空图。
+   `stages=()` 表示全部候选边始终启用；此时不设置重复周期。
+   阶段的 `edge_overrides` 可为启用边覆盖矩阵权；未覆盖的边使用基础矩阵，各阶段互不继承。
+   使用覆盖时必须设置 `common_row_basis`，基础矩阵和阶段矩阵的行空间均须包含其列空间。
+5. **选择循环方式。** `repeat_period_s=None` 让最后阶段一直生效；设置周期时，
+   周期必须有限且大于最后阶段开始时间。按有效控制时间切换，默认动捕丢失停车
+   期间冻结，恢复后继续，`reset()` 从第一个阶段重启。瞬时拓扑可以不连通，
+   但任意切换方案不自动获得编队收敛保证；四车、六车示例的各阶段均连通。
+6. **设置增益与任务。** `SubspaceControlConfig(k=...)` 的 `k` 为正有限数。
+   仅测试构型收敛时保留 `modes=None, coefficients=()`。需要运动任务时，
+   每个模态按车辆顺序填写二维速度向量，并满足基础边及每阶段启用边的零空间约束
+   `A_ij(Z_j-Z_i)=0`；`coefficients` 与模态一一对应，支持常数或有效控制时间函数。
+   闭环 `task_feedback` 与非空 `coefficients` 不能同时配置。
+7. **设置运行参数并检查。** 通过 `runtime`、`obstacle_avoidance`、`static_obstacles`
+   覆盖公共默认值；限速约束反馈与任务叠加后的速度。避障会改变纯子空间反馈的运动。
+   启动前可仅加载并校验配置，不连接 ROS、UDP 或实车：
+
+```bash
+python3 -c 'from configs.switch_subspace_four_line import CONFIG; CONFIG.validate(); print(CONFIG.name)'
+```
+
+从 `swarm_lab/` 执行上述命令；为新配置替换导入模块名。校验通过后按模块名运行：
+
+```bash
+python3 run_experiment.py --config switch_subspace_four_line
+```
+
+### 阶段矩阵权与公共行子空间
+
+`common_row_basis` 按列给出各矩阵行空间须包含的公共子空间基，形状为 `(控制维度, 基向量数)`。
+二维 `span{(1, -2)}` 写作 `((1.0,), (-2.0,))`。基必须非空、有限且列线性无关；
+启动前将其正交化，并通过 SVD 检查所有基础矩阵、覆盖矩阵均满足
+`span(C) ⊆ row(A)`，投影残差容差为 `1e-9`。矩阵还须有限、维度匹配、对称且半正定。
+未使用阶段覆盖时，可保留 `None`。`free_direction` 仍定义零空间中的自由相对运动方向；
+对于对称矩阵，该方向必须与公共行子空间正交。
+
+`edge_overrides` 是 `SubspaceEdgeConfig` 元组，支持 `matrix`、`free_direction`、
+`expected_points`，优先级与基础边一致。覆盖边必须在本阶段启用，不得重复，
+不能指定 `bias`；偏置始终沿用基础边的方向与数值，反向引用不改变偏置。
+每阶段还会检查实际启用约束的偏置共同可行性及任务模态零空间条件。
+
+二维 `matrix=((1, 0), (0, 1))` 的行空间为整个 XY 平面，包含任意公共行子空间，
+其零空间为 `{0}`。零偏置下，该边约束两车相对位移趋于零；非零偏置下趋于固定偏置。
+零矩阵的行空间为 `{0}`，无法包含非零公共行子空间。
+例如下面的拓扑先允许沿 `(2, 1)` 自由运动，再约束到点，最后恢复基础矩阵：
+
+```python
+SubspaceTopologyConfig(
+    edges=(SubspaceEdgeConfig("car1", "car5", free_direction=(2.0, 1.0)),),
+    common_row_basis=((1.0,), (-2.0,)),
+    stages=(
+        SubspaceTopologyStageConfig(0.0, (("car1", "car5"),)),
+        SubspaceTopologyStageConfig(
+            2.0, (("car1", "car5"),),
+            edge_overrides=(SubspaceEdgeConfig("car1", "car5", matrix=((1, 0), (0, 1))),),
+        ),
+        SubspaceTopologyStageConfig(4.0, (("car1", "car5"),)),
+    ),
+    repeat_period_s=None,
+)
+```
+
+## 四车切换直线 `switch_subspace_four_line.py`
+
+车辆依次为 car1、car5、car6、car8，地址为 `10.1.1.81`、`10.1.1.85`、
+`10.1.1.86`、`10.1.1.88`，均为 peer。六条候选边构成完整无向边集合，均配置
+`free_direction=(1.0, -2.0)`、零偏置，得到固定矩阵：
+
+```text
+A = [[0.8, 0.4], [0.4, 0.2]]
+A (1, -2)^T = 0
+```
+
+目标为所有相对位移 `p_j-p_i` 趋于 `span{(1, -2)}`，即趋于斜率 −2 的共同直线。
+直线可以平移，不要求穿过原点；沿线坐标、车间距离和顺序均不受约束。
+采用 `k=1.0`，无任务输入，避障关闭；其他运行参数使用公共默认值。
+
+| 周期内有效控制时间 | 拓扑 | 启用边 |
+| --- | --- | --- |
+| [0, 2) 秒 | 环形 | 1–5、5–6、6–8、8–1 |
+| [2, 4) 秒 | 以 car1 为中心的星形 | 1–5、1–6、1–8 |
+| [4, 6) 秒 | 链形 | 1–6、6–5、5–8 |
+
+![四车环形、星形、链形拓扑示意](figures/switch_subspace_four_line.svg)
+
+图中节点为车辆，线段为当前启用的无向反馈边；图形布局只表示连接关系，
+不表示车辆的期望位置或自由子空间方向。配置中各 `*_EDGES` 定义旁也附有注释示意图。
+
+6 秒后重复。`FREE_DIRECTION`、`FEEDBACK_GAIN`、`PHASE_DURATION_S` 分别设置方向、
+增益、阶段时长，周期自动取三个阶段时长之和；三个 `*_EDGES` 元组定义阶段拓扑。
+增删阶段时同步调整时间表与周期；新增边时先加入 `CANDIDATE_EDGES`。
+
+## 六车四次切换 `switch_subspace_six_line.py`
+
+运行 `python3 run_experiment.py --config switch_subspace_six_line`。
+六车依次为 car1、car2、car3、car5、car6、car8，地址分别为
+`10.1.1.81`、`10.1.1.82`、`10.1.1.83`、`10.1.1.85`、`10.1.1.86`、`10.1.1.88`，
+全部为 peer。保留四车示例的车辆，补充 car2、car3；车辆顺序由
+`VEHICLE_NUMBERS` 指定。每阶段均为连通无向图，共五种网络结构：
+
+| 有效控制时间 | 拓扑 | 启用边 |
+| --- | --- | --- |
+| [0, 2) 秒 | 环形 | 1–2、2–3、3–5、5–6、6–8、8–1 |
+| [2, 4) 秒 | car1 星形 | 1–2、1–3、1–5、1–6、1–8 |
+| [4, 6) 秒 | 链形 | 1–3、3–6、6–2、2–8、8–5 |
+| [6, 8) 秒 | car1/car6 双星形 | 1–6、1–2、1–3、6–5、6–8 |
+| [8, ∞) 秒 | 完全图 | 六车所有两两组合，共 15 条边 |
+
+![六车环形、星形、链形、双星形、完全图拓扑示意](figures/switch_subspace_six_line.svg)
+
+每幅图按对应阶段的 `active_edges` 绘制；节点颜色对应固定车辆编号。
+虚线表示使用单位矩阵 `I₂` 的启用边，其零空间为 `{0}`；实线边使用基础投影矩阵。
+线段交叉处没有车辆节点。完全图连接所有车辆对，共 15 条边；
+配置的 `COMPLETE_EDGES` 旁附有邻接示意矩阵，`1` 表示对应两车之间有边。
+
+`PHASE_DURATION_S=2.0`，阶段开始时间为 0、2、4、6、8 秒。
+`repeat_period_s=None`，因此只发生四次切换，之后保持完全图；默认不自动结束实验。
+离散控制周期在有效控制时间首次达到各边界时应用对应阶段。
+
+15 条候选边的基础配置均使用 `free_direction=(2.0, 1.0)`、零偏置，基础矩阵为
+`A=((0.2, -0.4), (-0.4, 0.8))`，行空间为 `span{(1, -2)}`，零空间为 `span{(2, 1)}`。
+第二阶段通过 `STAR_EDGE_OVERRIDES` 将 1–5、1–8 的矩阵改为 `POINT_MATRIX=I₂`；
+第四阶段通过 `DOUBLE_STAR_EDGE_OVERRIDES` 将 1–2、6–8 的矩阵改为 `I₂`。
+这些边反馈同时约束相对位移的两个分量，零偏置下趋于两车位置重合；
+第三、第五阶段均恢复基础矩阵，不继承前一阶段的覆盖。各阶段有效约束图均连通。
+最后阶段六车相对位移趋于 `span{(2, 1)}`，整体直线位置及最终间距不预设；
+单位矩阵生效期间，车辆沿该直线方向的坐标也会变化。
+`k=1.0`，无任务输入，避障关闭；其余运行参数沿用公共默认值。
+公共行空间基为 `COMMON_ROW_BASIS`，通过 `common_row_basis` 配置；
+所有基础矩阵和阶段矩阵的行空间均包含该子空间，偏置保持不变。
 
 ## 七车飞翼 `flyingwing.py`
 
@@ -393,7 +545,7 @@ python3 run_experiment.py --config subspace_pentagon_triangle
 
 每个配置包含一个两车相向/反向运动模态。模态系数在 [0,3) 秒为 0、
 [3,6) 秒为 0.2、[6,9) 秒为 −0.2，之后为 0；运动方向由各模态向量决定。
-四个模块的 `CONFIG.name` 均为 `subspace_two`，记录目录使用这个前缀；
+四个模块的 `CONFIG.name` 均为 `subspace_two`，记录归入 `runs/subspace_two/`，运行目录使用这个前缀；
 不存在 `configs.subspace_two` 模块。示例：
 
 ```bash

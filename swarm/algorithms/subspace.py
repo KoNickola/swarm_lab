@@ -1,4 +1,4 @@
-"""Fixed matrix-weight subspace feedback and normalized edge metrics."""
+"""Matrix-weight feedback with scheduled activation, weights, and edge metrics."""
 
 import numpy as np
 
@@ -7,6 +7,7 @@ from swarm.domain.subspace import (
     TOLERANCE,
     evaluate_task_coefficients,
     prepare_subspace,
+    prepare_subspace_stages,
 )
 
 
@@ -22,6 +23,9 @@ class SubspaceFormationController:
         self.vehicle_ids = tuple(vehicle_ids)
         self.dimension, self.edges, self.modes = prepare_subspace(
             self.vehicle_ids, topology, control, control_space)
+        self.topology_schedule, self.stage_edges = prepare_subspace_stages(
+            topology, self.edges, self.modes, self.dimension,
+        )
         if not np.isfinite(command_speed_limit_mps) or command_speed_limit_mps <= 0:
             raise ValueError("command speed limit must be positive and finite")
         self.control = control
@@ -56,13 +60,19 @@ class SubspaceFormationController:
             valid.append(state is not None and state.valid and bool(np.all(np.isfinite(position))))
             positions.append(position)
         result = PlannerResult(snapshot.timestamp, ready=all(valid), subspace_samples=[])
+        stage, active_mask = self.topology_schedule.select(self._elapsed_s)
+        effective_edges = self.stage_edges[stage if stage is not None else 0]
+        result.subspace_topology_stage = stage
+        result.subspace_control_time_s = self._elapsed_s
         residuals = np.zeros((n, d))
         errors = []
-        for edge in self.edges:
+        for edge, active in zip(effective_edges, active_mask):
             i, j = edge.source, edge.target
             relative = residual = None
             error, reason = None, ""
-            if not (valid[i] and valid[j]):
+            if not active:
+                reason = "inactive_topology"
+            elif not (valid[i] and valid[j]):
                 reason = "invalid_state"
             else:
                 relative = positions[j] - positions[i]
@@ -86,7 +96,8 @@ class SubspaceFormationController:
                 self.vehicle_ids[i], self.vehicle_ids[j],
                 None if relative is None else _vector3(relative), _vector3(edge.bias),
                 None if residual is None else _vector3(residual),
-                edge.matrix_norm, error, reason))
+                edge.matrix_norm, error, reason, active,
+                tuple(tuple(float(value) for value in row) for row in edge.matrix)))
         if self.task_controller is None:
             coefficients = evaluate_task_coefficients(
                 self.control.coefficients,

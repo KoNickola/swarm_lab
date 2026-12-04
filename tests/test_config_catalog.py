@@ -41,6 +41,9 @@ class ConfigCatalogTest(unittest.TestCase):
             # flyingwing is an explicit filename exception for a subspace config.
             if module_name == "flyingwing":
                 self.assertEqual(config.algorithm, "subspace")
+            elif module_name.startswith("switch_"):
+                self.assertEqual(config.algorithm, "subspace")
+                self.assertTrue(module_name.startswith("switch_subspace_"))
             else:
                 self.assertTrue(module_name.startswith(config.algorithm + "_"))
 

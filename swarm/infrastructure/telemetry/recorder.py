@@ -73,6 +73,9 @@ class ExperimentRecorder:
         self._subspace_files = []
         self._subspace_edge_writer = None
         self._subspace_summary_writer = None
+        self._topology_file = None
+        self._last_topology_stage = None
+        self._last_topology_control_time = None
         self._task_file = None
         self._first_time: Optional[float] = None
         self._next_record_time: Optional[float] = None
@@ -96,10 +99,12 @@ class ExperimentRecorder:
             self._first_time = frame.monotonic_time
             self._next_record_time = frame.monotonic_time
             self._last_flush_time = frame.monotonic_time
+        elapsed = frame.monotonic_time - self._first_time
+        # Switch events are inspected before the regular CSV rate limit.
+        self._record_topology(frame, elapsed)
         if self._next_record_time is not None and frame.monotonic_time < self._next_record_time:
             return
         self._next_record_time = frame.monotonic_time + self.interval
-        elapsed = frame.monotonic_time - self._first_time
         for vehicle_id, state in frame.snapshot.states.items():
             if not state.valid:
                 continue
@@ -171,6 +176,39 @@ class ExperimentRecorder:
                 self._task_file.flush()
             self._last_flush_time = frame.monotonic_time
 
+    def _record_topology(self, frame: ControlFrame, elapsed: float) -> None:
+        """Persist the initial topology and each stage actually used by control."""
+        planner = frame.planner
+        stage = planner.subspace_topology_stage
+        if stage is None or planner.subspace_samples is None:
+            return
+        control_time = planner.subspace_control_time_s
+        restarted = (self._last_topology_control_time is not None
+                     and control_time < self._last_topology_control_time)
+        self._last_topology_control_time = control_time
+        if stage == self._last_topology_stage and not restarted:
+            return
+        if self._topology_file is None:
+            self._topology_file = (self.run_directory / "subspace_topology.jsonl").open(
+                "w", encoding="utf-8")
+        record = {
+            "time_s": elapsed,
+            "mocap_time_s": frame.snapshot.timestamp,
+            "control_time_s": control_time,
+            "topology_stage": stage,
+            "active_edges": [[sample.source_id, sample.target_id]
+                             for sample in planner.subspace_samples if sample.active],
+        }
+        matrices = [
+            {"source_id": sample.source_id, "target_id": sample.target_id, "matrix": sample.matrix}
+            for sample in planner.subspace_samples if sample.active and sample.matrix is not None
+        ]
+        if len(matrices) == len(record["active_edges"]):
+            record["edge_matrices"] = matrices
+        self._topology_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self._topology_file.flush()
+        self._last_topology_stage = stage
+
     def _record_subspace(self, frame: ControlFrame, elapsed: float) -> None:
         samples = frame.planner.subspace_samples
         if samples is None:
@@ -180,7 +218,11 @@ class ExperimentRecorder:
             for prefix in ("relative", "bias", "residual"):
                 edge_columns.extend(prefix + "_" + axis for axis in "xyz")
             edge_columns += ["matrix_norm", "normalized_error", "valid", "invalid_reason"]
+            edge_columns += ["active", "control_time_s", "topology_stage"]
+            edge_columns += ["matrix_dimension"] + ["matrix_" + first + second
+                for first in "xyz" for second in "xyz"]
             summary_columns = ["time_s", "mocap_time_s", "subspace_edge_rms", "valid_edges", "total_edges"]
+            summary_columns += ["active_edges", "control_time_s", "topology_stage"]
             for filename, columns in (("subspace_edges.csv", edge_columns),
                                       ("subspace_summary.csv", summary_columns)):
                 output = (self.run_directory / filename).open("w", newline="", encoding="utf-8")
@@ -191,11 +233,21 @@ class ExperimentRecorder:
                     self._subspace_edge_writer = writer
                 else:
                     self._subspace_summary_writer = writer
-        times = {"time_s": "%.6f" % elapsed, "mocap_time_s": "%.9f" % frame.snapshot.timestamp}
+        times = {"time_s": "%.6f" % elapsed, "mocap_time_s": "%.9f" % frame.snapshot.timestamp,
+                 "control_time_s": frame.planner.subspace_control_time_s,
+                 "topology_stage": frame.planner.subspace_topology_stage}
         for sample in samples:
             row = dict(times, source_id=sample.source_id, target_id=sample.target_id,
                        matrix_norm=sample.matrix_norm, normalized_error=sample.error,
-                       valid=int(sample.error is not None), invalid_reason=sample.invalid_reason)
+                       valid=int(sample.error is not None), invalid_reason=sample.invalid_reason,
+                       active=int(sample.active))
+            dimension = len(sample.matrix) if sample.matrix is not None else 0
+            row["matrix_dimension"] = dimension or None
+            for i, first in enumerate("xyz"):
+                for j, second in enumerate("xyz"):
+                    row["matrix_" + first + second] = (
+                        sample.matrix[i][j] if i < dimension and j < dimension else None
+                    )
             for prefix in ("relative", "bias", "residual"):
                 vector = getattr(sample, prefix)
                 for index, axis in enumerate("xyz"):
@@ -203,7 +255,8 @@ class ExperimentRecorder:
             self._subspace_edge_writer.writerow(row)
         self._subspace_summary_writer.writerow(dict(
             times, subspace_edge_rms=frame.planner.subspace_edge_rms,
-            valid_edges=frame.planner.subspace_valid_edges, total_edges=len(samples)))
+            valid_edges=frame.planner.subspace_valid_edges, total_edges=len(samples),
+            active_edges=sum(sample.active for sample in samples)))
 
     def close(self) -> None:
         if self._file.closed:
@@ -216,3 +269,5 @@ class ExperimentRecorder:
         self._bearing_file.close()
         if self._task_file is not None:
             self._task_file.close()
+        if self._topology_file is not None:
+            self._topology_file.close()

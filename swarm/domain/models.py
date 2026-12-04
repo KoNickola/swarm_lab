@@ -81,6 +81,9 @@ class SubspaceEdgeSample:
     matrix_norm: float
     error: Optional[float]
     invalid_reason: str = ""
+    active: bool = True
+    # Actual stage weight, including zero weights on enabled edges.
+    matrix: Optional[Tuple[Tuple[float, ...], ...]] = None
 
 
 @dataclass
@@ -98,6 +101,8 @@ class PlannerResult:
     subspace_edge_rms: Optional[float] = None
     subspace_valid_edges: int = 0
     task_feedback: Optional[TaskFeedbackResult] = None
+    subspace_topology_stage: Optional[int] = None
+    subspace_control_time_s: Optional[float] = None
 
 
 @dataclass(frozen=True)
