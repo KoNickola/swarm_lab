@@ -1,4 +1,4 @@
-"""Load trusted configuration modules and validate in-memory web overrides."""
+"""Load trusted Python configurations and validate web overrides."""
 
 from __future__ import annotations
 
@@ -6,8 +6,12 @@ from dataclasses import fields, is_dataclass, replace
 import importlib
 from ipaddress import IPv4Address
 from math import isfinite
+import os
 from pathlib import Path
+from pprint import pformat
 import re
+from stat import S_IMODE
+from tempfile import NamedTemporaryFile
 from typing import get_args, get_type_hints
 
 from swarm.application.planner_factory import build_swarm_planner
@@ -39,19 +43,31 @@ def plain(value):
     return value
 
 
+_CONFIG_ROOT = Path(__file__).resolve().parents[2] / "configs"
+_SAVE_MARKER = b"\n\n# BEGIN WEB EXPERIMENT CONFIG\n"
+_SAVE_END = b"# END WEB EXPERIMENT CONFIG\n"
+
+
 def module_names():
-    root = Path(__file__).resolve().parents[2] / "configs"
-    return sorted(path.stem for path in root.glob("*.py") if not path.stem.startswith("_"))
+    return sorted(path.stem for path in _CONFIG_ROOT.glob("*.py") if not path.stem.startswith("_"))
 
 
-def load_config(name):
+def _config_module(name):
     if name not in module_names():
         raise ValueError("配置模块不在 configs 目录中")
-    config = getattr(importlib.import_module("configs." + name), "CONFIG", None)
+    return importlib.import_module("configs." + name)
+
+
+def _module_config(source):
+    config = getattr(source, "CONFIG", None)
     if not isinstance(config, ExperimentConfig):
         raise ValueError("配置模块必须导出 ExperimentConfig 类型的 CONFIG")
     config.validate()
     return config
+
+
+def load_config(name):
+    return _module_config(_config_module(name))
 
 
 def catalog():
@@ -224,7 +240,16 @@ def _vehicle_mapping_base(base, overrides):
 
 def configure(module, overrides=None):
     """Construct a validated runtime copy; never rewrite a configuration module."""
-    base = load_config(module)
+    source = _config_module(module)
+    base = _module_config(source)
+    original = getattr(source, "_web_base_config", base)
+    return restore_web_config(base, overrides, original)
+
+
+def restore_web_config(base, overrides, original=None):
+    """Restore data using trusted configuration objects and validate the result."""
+    if original is None:
+        original = base
     _finite_json(overrides)
     base = _vehicle_mapping_base(base, overrides)
     config = _restore(base, overrides) if overrides is not None else base
@@ -240,7 +265,7 @@ def configure(module, overrides=None):
         raise ValueError("UDP 端口必须在 1 至 65535 之间")
     if not 0 < config.runtime.udp_timeout_s <= 0.5:
         raise ValueError("UDP 超时必须在 0 至 0.5 秒之间")
-    if config.ground_vehicle_control.max_speed_mps > base.ground_vehicle_control.max_speed_mps:
+    if config.ground_vehicle_control.max_speed_mps > original.ground_vehicle_control.max_speed_mps:
         raise ValueError("网页不能提高 Python 配置中的底盘物理速度上限")
     for vehicle in config.vehicles:
         IPv4Address(vehicle.address)
@@ -251,6 +276,73 @@ def configure(module, overrides=None):
     config.validate()
     build_swarm_planner(config)
     return config
+
+
+def _changed_fields(base, updated, before, after):
+    """Keep original Python defaults for fields the web editor did not change."""
+    changes = {}
+    for field in fields(base):
+        name = field.name
+        if not field.init or before[name] == after[name]:
+            continue
+        old, new = getattr(base, name), getattr(updated, name)
+        if name != "task_feedback" and is_dataclass(old) and type(old) is type(new):
+            changes[name] = _changed_fields(old, new, before[name], after[name])
+        else:
+            changes[name] = after[name]
+    return changes
+
+
+def save_config(module, overrides):
+    """Atomically replace the managed footer and publish the saved CONFIG."""
+    if not isinstance(overrides, dict):
+        raise ValueError("保存时必须提供实验配置对象")
+    source = _config_module(module)
+    path = _CONFIG_ROOT / (module + ".py")
+    if path.is_symlink() or Path(source.__file__).resolve() != path:
+        raise ValueError("只能保存 configs 目录中的原 Python 配置文件")
+    current = _module_config(source)
+    original = getattr(source, "_web_base_config", current)
+    updated = restore_web_config(current, overrides, original)
+    data = plain(updated)
+    mapped = _vehicle_mapping_base(original, data)
+    changes = _changed_fields(mapped, updated, plain(mapped), data)
+    if updated.vehicle_ids != original.vehicle_ids:
+        changes["vehicles"] = data["vehicles"]
+    # Verify that a fresh import can rebuild the saved data from the original CONFIG.
+    if plain(restore_web_config(original, changes)) != data:
+        raise ValueError("实验配置无法从原 Python 配置完整恢复")
+    original_bytes = path.read_bytes()
+    prefix, marker, footer = original_bytes.partition(_SAVE_MARKER)
+    if marker and (not footer.endswith(_SAVE_END) or _SAVE_MARKER in footer):
+        raise ValueError("Python 文件中的网页配置段格式不正确")
+    block = (
+        "from swarm.web_bridge.configuration import restore_web_config as _restore_web_config\n\n"
+        "_web_base_config = CONFIG\n"
+        "CONFIG = _restore_web_config(_web_base_config, "
+        + pformat(changes, width=96, sort_dicts=False)
+        + ")\n"
+    )
+    # The footer uses Python literals only, including for browser-provided strings.
+    contents = prefix + _SAVE_MARKER + block.encode("ascii", "backslashreplace") + _SAVE_END
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            os.fchmod(stream.fileno(), S_IMODE(path.stat().st_mode))
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.read_bytes() != original_bytes:
+            raise ValueError("Python 配置文件已被修改，请重试")
+        # Remove stale bytecode before replacement, including same-size writes within one second.
+        Path(source.__cached__).unlink(missing_ok=True)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    source._web_base_config = original
+    source.CONFIG = updated
 
 
 def topology_edges(config, stage=None):

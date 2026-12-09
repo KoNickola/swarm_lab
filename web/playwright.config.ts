@@ -5,7 +5,7 @@ export default defineConfig({
   timeout: 30_000,
   workers: 1,
   use: {
-    baseURL: "http://127.0.0.1:5173",
+    baseURL: "http://127.0.0.1:4173",
     viewport: { width: 1512, height: 1050 },
     launchOptions: {
       args: [
@@ -18,10 +18,20 @@ export default defineConfig({
     screenshot: "only-on-failure",
     trace: "retain-on-failure",
   },
-  webServer: {
-    command: "npm run dev -- --port 5173 --strictPort",
-    url: "http://127.0.0.1:5173",
-    reuseExistingServer: true,
-    timeout: 30_000,
-  },
+  webServer: [
+    {
+      command: "python3 run_web_bridge.py --port 18765",
+      cwd: "..",
+      url: "http://127.0.0.1:18765/api/state",
+      reuseExistingServer: false,
+      timeout: 30_000,
+    },
+    {
+      command: "npm run dev -- --port 4173 --strictPort",
+      env: { SWARM_WEB_BRIDGE_PORT: "18765" },
+      url: "http://127.0.0.1:4173",
+      reuseExistingServer: false,
+      timeout: 30_000,
+    },
+  ],
 });

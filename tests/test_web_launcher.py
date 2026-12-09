@@ -7,6 +7,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -20,10 +21,22 @@ READY = (ROOT / "web/.tooling/node/bin/node").is_file() and (
 
 
 class LauncherArgumentsTests(unittest.TestCase):
+    def test_ros_version_is_selected_in_web_interface(self):
+        result = subprocess.run(["bash", str(SCRIPT), "--ros-version", "2", "--monitor-only"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+
     def test_help_does_not_start_services(self):
         result = subprocess.run(["bash", str(SCRIPT), "--help"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)
-        self.assertIn("--monitor-only", result.stdout)
+        self.assertNotIn("--monitor-only", result.stdout)
+
+    def test_removed_monitor_only_argument_is_rejected(self):
+        for command in (["bash", str(SCRIPT)], [sys.executable, str(ROOT / "run_web_bridge.py")]):
+            with self.subTest(command=command):
+                result = subprocess.run([*command, "--monitor-only"], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--monitor-only", result.stderr)
 
     def test_invalid_arguments_fail_before_startup(self):
         for args in (["--config"], ["--config="], ["--port", "9000"]):
@@ -85,10 +98,9 @@ class LauncherLifecycleTests(unittest.TestCase):
                                     "service left running on port %s" % port)
 
     def test_start_proxy_config_and_ctrl_c_cleanup(self):
-        self.start("--config", "bearing_two", "--monitor-only")
+        self.start("--config", "bearing_two")
         state = self.wait_ready()
         self.assertEqual(state["configModule"], "bearing_two")
-        self.assertTrue(state["monitorOnly"])
         self.assertFalse(state["connected"])
         self.assertFalse(state["armed"])
         self.process.send_signal(signal.SIGINT)
@@ -96,7 +108,7 @@ class LauncherLifecycleTests(unittest.TestCase):
         self.assert_ports_closed()
 
     def test_backend_exit_stops_frontend(self):
-        self.start("--monitor-only")
+        self.start()
         self.wait_ready()
         children = Path("/proc/%s/task/%s/children" % (self.process.pid, self.process.pid))
         bridge = None
@@ -118,7 +130,7 @@ class LauncherLifecycleTests(unittest.TestCase):
             existing.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             existing.bind(("127.0.0.1", 5173))
             existing.listen()
-            self.start("--monitor-only")
+            self.start()
             self.assertNotEqual(self.process.wait(timeout=15), 0)
             self.assertIn("5173", self.logs())
             self.assertEqual(existing.getsockname()[1], 5173)

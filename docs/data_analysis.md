@@ -207,3 +207,38 @@ python3 tools/plot_constraint_animation_obstacle.py runs/<实验名>/<运行目�
 `plot_constraint_animation_obstacle.py` 是带固定场地图形的展示脚本，
 其图形用于离线标注，不参与实车控制或配置中的避障计算。
 各工具的完整选项通过 `python3 tools/<脚本名>.py --help` 查看。
+
+
+## 通用科研绘图
+
+从 `swarm_lab/` 执行，`RUN` 指向含 `metadata.json` 和 `trajectory.csv` 的历史运行，
+或含 `manifest.json` 和对应位姿 CSV 的动捕运行。
+
+```bash
+RUN="runs/<实验名>/<运行目录>"
+python3 -m tools.scientific_plots.trajectory "$RUN" --agents car1 car3 --start-s 0 --end-s 5 --format pdf
+python3 -m tools.scientific_plots.trajectory_gif "$RUN" --speed 2 --fps 20 --trail-s 3
+python3 -m tools.scientific_plots.state "$RUN" --at-s 2.5 --output figures/state_2_5.svg
+```
+
+- 通用选项包括 `--agents`、`--frame`、`--start-s`、`--end-s`、`--title`、`--xlabel`、
+  `--ylabel`、`--dpi`、`--figsize`、`--xlim`、`--ylim`、`--no-legend` 和 `--no-grid`。
+  多坐标系记录需要指定 `--frame`，未标注坐标系用空字符串。
+- 静态图支持 PNG、PDF 和 SVG，默认 PNG、300 DPI。GIF 默认 20 fps、120 DPI。
+  可以用 `--format` 或输出后缀选择格式。相对输出路径以单次记录目录为基准，默认存到 `figures/`。
+- 状态图的 `--at-s` 默认为所选区间的起点。指定已知收敛时刻即可绘制该时刻的状态。
+  「允许的采样时间差」默认是记录采样间隔的三倍，可用 `--max-age-s` 调整。
+  状态图取目标时刻及之前的最近位姿，时间差超过此值时标为缺测。
+  轨迹图会在相邻采样的时间差超过此值时断开，动画同时应用这两条规则。
+- 数据分析的「绘图」板块可选智能体、时间范围和格式。状态图可以取回放游标，生成后可预览 PNG、SVG、GIF
+  并下载文件。PDF 可直接下载。网页 GIF 每次最多 600 帧。
+- 历史记录含相应误差数据时，「绘图」还提供 Bearing 误差与稳态分析、Subspace 全局约束误差 RMS
+  和逐边约束误差。三项均支持自定义标题、轴名称、轴范围、时间范围和网格线，并可导出 PNG、PDF、SVG 和 GIF。
+  Bearing 的轴范围应用于误差图，轨迹图可单独命名坐标轴。起止时间截取绘图数据，稳态统计使用完整记录。
+  GIF 可调整播放速度和帧率，生成的文件可在页面预览和下载。
+- 「绘图细节」可显示或隐藏图例，静态图和 GIF 均适用。全局 RMS 默认隐藏图例，逐边误差和 Bearing 默认显示。
+- Web 根据历史记录里实际存在且含数据行的误差表提供图表选项。Bearing 读取 `bearing_edges.csv`，
+  Subspace 的全局 RMS 和逐边图分别读取 `subspace_summary.csv` 与 `subspace_edges.csv`。
+  仅含位姿的动捕记录可使用通用轨迹和状态图。
+- 自定义标题和轴标签使用 Matplotlib 的字体配置，中文标签需要可用的中文字体。
+- 若绘图请求返回 HTTP 404，请重启 Swarm Lab，确保网页与提供 `/api/plot` 的 Web Bridge 同时更新。

@@ -991,68 +991,27 @@ h1 {
   width: 14px;
   height: 14px;
 }
-.axis-widget {
+.map-axis-labels {
   position: absolute;
-  bottom: 14px;
-  right: 15px;
-  width: 54px;
-  height: 54px;
-  font-family: var(--mono);
-  font-size: 9px;
+  inset: 0;
   pointer-events: none;
 }
-.axis-origin {
+.map-axis-label {
   position: absolute;
-  width: 4px;
-  height: 4px;
-  bottom: 13px;
-  left: 14px;
-  background: #8197ab;
-  border-radius: 50%;
+  visibility: hidden;
+  transform: translate(5px, -105%);
+  font: 700 12px var(--font-mono);
+  text-shadow: 0 1px 3px var(--color-map);
 }
-.axis-x {
-  position: absolute;
-  left: 39px;
-  bottom: 10px;
-  color: #d18b92;
-}
-.axis-x:before {
-  position: absolute;
-  content: "";
-  height: 1px;
-  width: 19px;
-  background: #ae727b;
-  right: 11px;
-  top: 6px;
-}
-.axis-y {
-  position: absolute;
-  left: 13px;
-  top: 0;
-  color: #84bda8;
-}
-.axis-y:after {
-  position: absolute;
-  content: "";
-  width: 1px;
-  height: 19px;
-  background: #69a48e;
-  top: 13px;
-  left: 3px;
-}
-.axis-widget > span {
-  position: absolute;
-  font-size: 7px;
-  color: #7b9bbe;
-  left: 20px;
-  bottom: 0;
-}
+.map-axis-label-x { color: var(--color-map-axis-x); }
+.map-axis-label-y { color: var(--color-map-axis-y); }
+.map-axis-label-z { color: var(--color-map-axis-z); }
 .body-map-label {
   position: absolute;
   display: flex;
   align-items: center;
   gap: 6px;
-  transform: translate(-50%, -175%);
+  transform: translate(-50%, -100%);
   font-family: var(--mono);
   font-size: 10px;
   background: #172530ed;
@@ -1075,7 +1034,7 @@ h1 {
   border-radius: 50%;
   background: var(--body-color);
 }
-.body-map-label > span {
+.body-map-label > .body-map-label-role {
   color: var(--body-color);
   border-left: 1px solid #5b6d7344;
   padding-left: 6px;
@@ -2537,7 +2496,7 @@ h1 {
   }
   .body-map-label {
     font-size: 9px;
-    padding: 5px 6px;
+    padding: 3px 4px;
   }
   .modal-backdrop {
     padding: 12px;
@@ -2555,4 +2514,25 @@ h1 {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+.position-vehicle-settings {
+  display: grid;
+  gap: var(--space-xs);
+  padding: var(--space-xs) var(--space-sm);
+  border-top: var(--rule-thin) solid var(--color-rule);
+}
+
+.position-vehicle-settings.has-address {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  align-items: end;
+}
+
+.position-vehicle-settings .field {
+  min-width: 0;
+}
+
+.position-vehicle-settings .field-help {
+  grid-column: 1 / -1;
+  margin: 0;
 }

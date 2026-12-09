@@ -44,6 +44,10 @@ class MocapSnapshot:
 
     timestamp: float
     states: Mapping[str, VehicleState] = field(default_factory=dict)
+    # Pose freshness is independent of the pose/twist pair required for control.
+    pose_frames: Optional[Mapping[str, str]] = None
+    # Accepted pose messages per second, measured independently of control.
+    pose_rates_hz: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, Save, Upload, PlugZap, Unplug } from "lucide-react";
+import { Download, Save, Upload } from "lucide-react";
 import type { DeviceSession, RealConfig } from "./deviceSession";
 import RealParameterGroups from "./RealParameterGroups";
 import { taskMotionErrors } from "./taskMotion";
@@ -12,7 +12,11 @@ import {
   type VehicleIpMode,
 } from "./configVehicles";
 
-const STORAGE = "swarm-lab-real-draft:v1";
+function editorText(config: RealConfig) {
+  const runtime = { ...config.runtime };
+  delete runtime.mocap_prefix;
+  return JSON.stringify({ ...config, runtime }, null, 2);
+}
 
 function parseEditor(text: string): RealConfig | null {
   try {
@@ -24,7 +28,6 @@ function parseEditor(text: string): RealConfig | null {
       typeof value.runtime !== "object" ||
       typeof value.runtime.control_hz !== "number" ||
       typeof value.runtime.command_speed_limit_mps !== "number" ||
-      typeof value.runtime.mocap_prefix !== "string" ||
       typeof value.runtime.udp_port !== "number" ||
       !value.formation_control ||
       typeof value.formation_control !== "object" ||
@@ -84,7 +87,7 @@ export default function DeviceConfigPanel({
   useEffect(() => {
     if (status) {
       setModule(status.configModule);
-      setText(JSON.stringify(status.config, null, 2));
+      setText(editorText(status.config));
       setVehicleIds(status.config.vehicles.map((vehicle) => vehicle.vehicle_id));
       setIpModes((previous) =>
         previous.length === status.config.vehicles.length &&
@@ -121,12 +124,15 @@ export default function DeviceConfigPanel({
     ? `槽位 ${autoIpError + 1} 的自动 IP 需要 car1–car174 编号；请完善编号或勾选自定义 IP。`
     : "");
   const invalidVehicles = mappingDirty || Boolean(vehicleError);
+  const changingModule = Boolean(status && module && module !== status.configModule);
   const dirty = Boolean(
     status &&
-    (invalidVehicles || module !== status.configModule ||
-      text !== JSON.stringify(status.config, null, 2)),
+    (invalidVehicles || changingModule ||
+      text !== editorText(status.config)),
   );
-  const locked = Boolean(status?.connected || device.busy || loading);
+  const controlLocked = Boolean(status?.armed || status?.mode === "estop" ||
+    status?.mode === "running" || status?.mode === "moving" || status?.mode === "resetting");
+  const locked = controlLocked || device.busy || loading;
   const editPath = (path: (string | number)[], value: unknown) => {
     if (!config) return;
     const next = structuredClone(config);
@@ -150,7 +156,7 @@ export default function DeviceConfigPanel({
     try {
       const loaded = await device.loadConfig(value);
       setModule(value);
-      setText(JSON.stringify(loaded.config, null, 2));
+      setText(editorText(loaded.config));
       setVehicleIds(loaded.config.vehicles.map((vehicle) => vehicle.vehicle_id));
       setIpModes(inferVehicleIpModes(loaded.config));
       setMessage("");
@@ -174,91 +180,55 @@ export default function DeviceConfigPanel({
       !value.config ||
       typeof value.config !== "object"
     )
-      throw new Error("真实配置草稿格式不正确");
+      throw new Error("实验配置 JSON 格式不正确");
     const restored = parseEditor(JSON.stringify(value.config));
-    if (!restored) throw new Error("真实配置草稿格式不正确");
+    if (!restored) throw new Error("实验配置 JSON 格式不正确");
     if (value.ipModes !== undefined && (!Array.isArray(value.ipModes) ||
       value.ipModes.length !== restored.vehicles.length ||
       value.ipModes.some((mode: unknown) => mode !== "auto" && mode !== "custom")))
-      throw new Error("IP 模式草稿格式不正确");
+      throw new Error("IP 模式格式不正确");
     setModule(value.module);
     const modes = value.ipModes ?? inferVehicleIpModes(restored);
-    setText(JSON.stringify(applyVehicleIpModes(restored, modes), null, 2));
+    setText(editorText(applyVehicleIpModes(restored, modes)));
     setIpModes(modes);
     setVehicleIds(
       restored.vehicles.map((vehicle) => vehicle.vehicle_id),
     );
-    setMessage("已载入草稿；应用前由服务端重新校验");
+    setMessage("已导入实验配置 JSON");
   };
+  const configState = !device.available
+    ? "等待连接本机服务"
+    : controlLocked
+      ? "请先停止实验控制并解除急停。"
+      : invalidVehicles
+        ? "请修正车辆编号或 IP 设置后再应用配置。"
+        : taskErrors.length
+          ? "请修正“任务运动设计”中的配置后再应用。"
+          : changingModule
+            ? "所选配置待应用。"
+            : dirty ? "参数已修改，待应用。" : "当前实验配置已生效。";
+  const applyControl = (
+    <>
+      <span className={`draft-state ${dirty ? "dirty" : ""}`} role="status">{configState}</span>
+      <button
+        className="button primary full-width"
+        disabled={locked || !config || !device.available || invalidVehicles || taskErrors.length > 0}
+        onClick={() => {
+          if (config) void device.configure(module, config);
+        }}
+      >
+        校验并应用实验配置
+      </button>
+    </>
+  );
   return (
     <div className="configuration-body real-configuration">
-      <div className="config-section">
-        <h3>真实设备连接</h3>
-        <p className="field-help">
-          加载 Python 配置的内存副本；连接仅订阅动捕，授权与启动分别操作。
-        </p>
-        <div className="real-connection-state" role="status">
-          <strong>
-            {!device.available
-              ? "本机服务未连接"
-              : status?.connected
-                ? "ROS 已连接"
-                : "服务就绪 · ROS 未连接"}
-          </strong>
-          <span>{status?.armed ? "已授权实车控制" : "运动指令未授权"}</span>
-        </div>
-        <div className="action-pair">
-          <button
-            className="button secondary"
-            disabled={
-              !device.available || device.busy || dirty || status?.connected
-            }
-            onClick={() => void device.command("connect")}
-          >
-            <PlugZap size={14} />
-            连接动捕
-          </button>
-          <button
-            className="button secondary"
-            disabled={!device.available || !status?.connected || device.busy}
-            onClick={() => void device.command("disconnect")}
-          >
-            <Unplug size={14} />
-            断开设备
-          </button>
-        </div>
-        <button
-          className="button primary full-width real-arm"
-          disabled={
-            !status?.connected ||
-            status.armed ||
-            device.busy ||
-            !device.available ||
-            status.mode === "estop" ||
-            status.monitorOnly ||
-            !status.bodies.every((body) => body.online)
-          }
-          onClick={() => void device.command("arm")}
-        >
-          授权实车控制
-        </button>
-        <p className="field-help">
-          动捕 {status?.mocapTimeoutS ?? 0.5}s 过期或页面心跳{" "}
-          {status?.leaseTimeoutS ?? 2}s 超时会停车并撤销授权。停止后需重新授权。
-        </p>
-        <p className="field-help">
-          UDP 仅显示发送结果，现有底盘协议没有执行回执。软件急停通过 UDP
-          发送停车指令。
-        </p>
-        {status?.monitorOnly && (
-          <p className="field-help">当前服务为只读监测模式，不能授权运动。</p>
-        )}
-      </div>
       <div className="config-section">
         <label className="field">
           <span>Python 实验配置</span>
           <select
             aria-label="Python 实验配置"
+            aria-describedby={status ? "active-experiment-config" : undefined}
             value={module}
             disabled={locked || !device.available}
             onChange={(event) => void select(event.target.value)}
@@ -276,6 +246,12 @@ export default function DeviceConfigPanel({
             ))}
           </select>
         </label>
+        {status && (
+          <p className="field-help applied-experiment-config" role="status" id="active-experiment-config">
+            已应用 {status.configModule} · {status.config.vehicles.length} 车
+          </p>
+        )}
+        {changingModule && <div className="config-switch-actions">{applyControl}</div>}
         {config?.runtime && (
           <>
             <div className="real-config-name">
@@ -284,7 +260,7 @@ export default function DeviceConfigPanel({
             <label className="field real-field">
               <span>控制算法</span>
               <select
-                aria-label="真实控制算法"
+                aria-label="控制算法"
                 value={config.algorithm}
                 disabled={locked}
                 onChange={(event) =>
@@ -318,7 +294,7 @@ export default function DeviceConfigPanel({
                     : "编队比例增益 kp"}
               </span>
               <input
-                aria-label="真实编队反馈增益"
+                aria-label="编队反馈增益"
                 type="number"
                 min="0"
                 step="0.1"
@@ -349,7 +325,7 @@ export default function DeviceConfigPanel({
               <label className="field">
                 <span>控制频率 / Hz</span>
                 <input
-                  aria-label="真实控制频率"
+                  aria-label="控制频率"
                   type="number"
                   min="1"
                   max="200"
@@ -363,7 +339,7 @@ export default function DeviceConfigPanel({
               <label className="field">
                 <span>速度上限 / m/s</span>
                 <input
-                  aria-label="真实速度上限"
+                  aria-label="速度上限"
                   type="number"
                   min="0.01"
                   max="0.3"
@@ -383,7 +359,7 @@ export default function DeviceConfigPanel({
             <label className="field real-field">
               <span>底盘控制器</span>
               <select
-                aria-label="真实底盘控制器"
+                aria-label="底盘控制器"
                 disabled={locked}
                 value={config.ground_vehicle_control?.controller_type ?? ""}
                 onChange={(e) =>
@@ -475,7 +451,7 @@ export default function DeviceConfigPanel({
                     <label className="field real-role-field">
                       <span>机器人角色</span>
                       <select
-                        aria-label={`${vehicle.vehicle_id} 真实角色`}
+                        aria-label={`${vehicle.vehicle_id} 编队角色`}
                         aria-describedby="real-role-help"
                         disabled={locked || !bearingRoles}
                         aria-invalid={!bearingRoles || undefined}
@@ -528,13 +504,10 @@ export default function DeviceConfigPanel({
             {config.algorithm !== "subspace" && (
               <p id="real-role-help" className="field-help">
                 {!bearingRoles
-                  ? "角色掩码无效，请在完整真实配置 JSON 中检查 leader_mask 的数量和布尔值。"
-                  : "新设 Leader 默认使用零速度参考；已有参考保留，改为 Follower 后不参与 Leader 控制。断开设备后可编辑，点击下方按钮应用；不写回 Python 文件。"}
+                  ? "角色掩码无效，请在完整实验配置 JSON 中检查 leader_mask 的数量和布尔值。"
+                  : "新设 Leader 默认使用零速度参考；已有参考保留，改为 Follower 后不参与 Leader 控制。停止实验控制后可编辑，点击下方按钮应用。"}
               </p>
             )}
-            <p className="field-help">
-              话题：{config.runtime.mocap_prefix}/车辆ID/pose 和 /twist。实验名称由 Python 模块定义。
-            </p>
             <p className="field-help">
               拓扑按原始邻接矩阵或矩阵权边、阶段边与矩阵覆盖执行。子空间任务可在“任务运动设计”中编辑，Python 函数引用只读。
             </p>
@@ -560,13 +533,13 @@ export default function DeviceConfigPanel({
           </>
         )}
         <details className="real-json-editor">
-          <summary>完整真实配置 JSON</summary>
+          <summary>完整实验配置 JSON</summary>
           <p className="field-help">
-            直接对应 ExperimentConfig 字段。断开设备后可编辑；不修改磁盘上的
+            直接对应 ExperimentConfig 字段。停止实验控制后可编辑；不修改磁盘上的
             CONFIG。$callable 项为只读引用。
           </p>
           <textarea
-            aria-label="完整真实配置 JSON"
+            aria-label="完整实验配置 JSON"
             value={text}
             spellCheck={false}
             disabled={locked}
@@ -578,69 +551,31 @@ export default function DeviceConfigPanel({
             }}
           />
         </details>
+      </div>
+      <div className="config-actions">
+        {!changingModule && applyControl}
+        <button
+          className="button secondary"
+          disabled={locked || !device.available || !module || !config || invalidVehicles || taskErrors.length > 0}
+          onClick={async () => {
+            if (!config) return;
+            setMessage("");
+            try {
+              await device.saveConfig(module, config);
+              setMessage(`已保存至 configs/${module}.py`);
+            } catch (error) {
+              report(error);
+            }
+          }}
+        >
+          <Save size={13} />
+          保存至 Python 文件
+        </button>
         {message && (
           <p className="field-help" role="status">
             {message}
           </p>
         )}
-      </div>
-      <div className="config-actions">
-        <span className="draft-state">
-          {!device.available
-            ? "等待连接本机服务"
-            : status?.connected
-              ? "设备已连接，修改配置前请先断开。"
-              : invalidVehicles
-                ? "请修正车辆编号或 IP 设置后再应用配置。"
-                : taskErrors.length
-                  ? "请修正“任务运动设计”中的配置后再应用。"
-                : module !== status?.configModule
-                  ? "新配置尚未生效，点击下方“校验并应用真实配置”后切换。"
-                  : dirty
-                    ? "参数已修改，点击下方“校验并应用真实配置”后生效。"
-                    : "当前配置已生效，可连接动捕。"}
-        </span>
-        <button
-          className="button primary full-width"
-          disabled={locked || !config || !device.available || invalidVehicles || taskErrors.length > 0}
-          onClick={() => {
-            if (config) void device.configure(module, config);
-          }}
-        >
-          校验并应用真实配置
-        </button>
-        <div className="action-pair">
-          <button
-            className="button secondary"
-            disabled={!config || invalidVehicles}
-            onClick={() => {
-              try {
-                localStorage.setItem(STORAGE, JSON.stringify(bundle()));
-                setMessage("真实配置草稿已保存到浏览器");
-              } catch (error) {
-                report(error);
-              }
-            }}
-          >
-            <Save size={13} />
-            保存草稿
-          </button>
-          <button
-            className="button secondary"
-            disabled={locked}
-            onClick={() => {
-              try {
-                const raw = localStorage.getItem(STORAGE);
-                if (!raw) throw new Error("没有真实配置草稿");
-                restore(raw);
-              } catch (error) {
-                report(error);
-              }
-            }}
-          >
-            载入草稿
-          </button>
-        </div>
         <div className="json-actions">
           <button
             className="text-button"
@@ -678,7 +613,7 @@ export default function DeviceConfigPanel({
           type="file"
           accept="application/json,.json"
           className="hidden-file"
-          aria-label="导入真实配置文件"
+          aria-label="导入实验配置文件"
           onChange={(event) => {
             const selected = event.target.files?.[0];
             if (selected) {

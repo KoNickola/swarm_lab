@@ -3,15 +3,15 @@ set -euo pipefail
 
 lab_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 config_module="bearing_three"
-bridge_options=()
+recording_args=()
 
 usage() {
   cat <<'EOF'
-用法：bash start_web.sh [--config 配置模块] [--monitor-only]
+用法：bash start_web.sh [--config 配置模块] [--recording-dir 目录]
 
 同时启动 Vite 前端（127.0.0.1:5173）和 Python bridge（127.0.0.1:8765）。
   --config 模块    初始 Python 配置，默认 bearing_three
-  --monitor-only   bridge 仅允许状态监测，禁止授权运动
+  --recording-dir 目录    添加动捕录制保存位置，可重复指定
   -h, --help       显示帮助
 
 继承当前终端的 Python/ROS 环境；启动服务不连接设备、不发送运动指令。
@@ -34,7 +34,14 @@ while (($#)); do
       [[ -n "$config_module" ]] || { echo '--config 不能为空。' >&2; exit 2; }
       shift
       ;;
-    --monitor-only) bridge_options+=(--monitor-only); shift ;;
+    --recording-dir)
+      if (($# < 2)) || [[ -z "$2" || "$2" == -* ]]; then
+        echo '--recording-dir 需要目录路径。' >&2
+        exit 2
+      fi
+      recording_args+=("$1" "$2")
+      shift 2
+      ;;
     -h|--help) usage; exit 0 ;;
     *) echo "不支持的参数：$1；使用 --help 查看用法。" >&2; exit 2 ;;
   esac
@@ -94,7 +101,7 @@ trap 'exit 143' TERM
 cd "$lab_dir"
 echo '正在启动：网页 http://127.0.0.1:5173 · bridge http://127.0.0.1:8765'
 echo '按 Ctrl+C 关闭前后端。'
-setsid python3 -u "$lab_dir/run_web_bridge.py" --config "$config_module" "${bridge_options[@]}" &
+setsid python3 -u "$lab_dir/run_web_bridge.py" --config "$config_module" ${recording_args[@]+"${recording_args[@]}"} &
 service_pids+=("$!")
 setsid bash "$lab_dir/web/scripts/npm.sh" run dev -- --port 5173 --strictPort &
 service_pids+=("$!")

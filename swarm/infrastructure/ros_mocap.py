@@ -18,48 +18,17 @@ except ImportError:  # pragma: no cover - permits tests outside ROS
     TwistStamped = None  # type: ignore
 
 
-class RosMocapSource:
-    """Merge the latest VRPN pose and twist for every configured vehicle."""
+class MocapStateBuffer:
+    """Merge the latest stamped pose and twist into world-frame snapshots."""
 
-    def __init__(self, vehicle_ids: Sequence[str], topic_prefix: str, queue_size: int = 10) -> None:
-        if rospy is None:
-            raise ImportError("rospy is required to use RosMocapSource")
+    def __init__(self, vehicle_ids: Sequence[str], topic_prefix: str) -> None:
         if not vehicle_ids:
             raise ValueError("vehicle_ids must not be empty")
         self.vehicle_ids = tuple(vehicle_ids)
         self.topic_prefix = topic_prefix.rstrip("/")
-        self.queue_size = queue_size
         self._lock = RLock()
-        self._subscribers: Dict[str, object] = {}
         self._states = {vehicle_id: VehicleState(vehicle_id) for vehicle_id in self.vehicle_ids}
         self._latest_timestamp = 0.0
-
-    def start(self) -> None:
-        with self._lock:
-            if self._subscribers:
-                return
-            for vehicle_id in self.vehicle_ids:
-                self._subscribers[vehicle_id + "_pose"] = rospy.Subscriber(
-                    "%s/%s/pose" % (self.topic_prefix, vehicle_id),
-                    PoseStamped,
-                    callback=lambda message, vid=vehicle_id: self._handle_pose(vid, message),
-                    queue_size=self.queue_size,
-                )
-                self._subscribers[vehicle_id + "_twist"] = rospy.Subscriber(
-                    "%s/%s/twist" % (self.topic_prefix, vehicle_id),
-                    TwistStamped,
-                    callback=lambda message, vid=vehicle_id: self._handle_twist(vid, message),
-                    queue_size=self.queue_size,
-                )
-
-    def stop(self) -> None:
-        with self._lock:
-            for subscriber in self._subscribers.values():
-                try:
-                    subscriber.unregister()
-                except Exception:
-                    pass
-            self._subscribers.clear()
 
     @staticmethod
     def _stamp_to_sec(stamp: object) -> float:
@@ -118,3 +87,41 @@ class RosMocapSource:
     def all_valid(self) -> bool:
         with self._lock:
             return all(state.valid for state in self._states.values())
+
+
+class RosMocapSource(MocapStateBuffer):
+    """Subscribe to the ROS 1 VRPN pose and twist topics."""
+
+    def __init__(self, vehicle_ids: Sequence[str], topic_prefix: str, queue_size: int = 10) -> None:
+        if rospy is None:
+            raise ImportError("rospy is required to use RosMocapSource")
+        super().__init__(vehicle_ids, topic_prefix)
+        self.queue_size = queue_size
+        self._subscribers: Dict[str, object] = {}
+
+    def start(self) -> None:
+        with self._lock:
+            if self._subscribers:
+                return
+            for vehicle_id in self.vehicle_ids:
+                self._subscribers[vehicle_id + "_pose"] = rospy.Subscriber(
+                    "%s/%s/pose" % (self.topic_prefix, vehicle_id),
+                    PoseStamped,
+                    callback=lambda message, vid=vehicle_id: self._handle_pose(vid, message),
+                    queue_size=self.queue_size,
+                )
+                self._subscribers[vehicle_id + "_twist"] = rospy.Subscriber(
+                    "%s/%s/twist" % (self.topic_prefix, vehicle_id),
+                    TwistStamped,
+                    callback=lambda message, vid=vehicle_id: self._handle_twist(vid, message),
+                    queue_size=self.queue_size,
+                )
+
+    def stop(self) -> None:
+        with self._lock:
+            for subscriber in self._subscribers.values():
+                try:
+                    subscriber.unregister()
+                except Exception:
+                    pass
+            self._subscribers.clear()

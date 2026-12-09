@@ -13,7 +13,7 @@ for (const width of [320, 375, 414, 768]) {
       viewport: innerWidth,
       controls: [
         ...document.querySelectorAll<HTMLElement>(
-          ".heading-actions button,.mobile-toolbar button,.map-toolbar button,.source-toolbar button",
+          ".experiment-control-buttons button,.mobile-toolbar button,.map-toolbar button,.source-toolbar button",
         ),
       ]
         .map((el) => ({

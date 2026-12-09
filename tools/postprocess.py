@@ -444,16 +444,22 @@ def _plot_subspace_edges(
     max_time_s: Optional[float] = None,
 ) -> None:
     """Plot recorded normalized errors for all directed subspace edges."""
-
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    path = run_directory / "subspace_edges.csv"
-    if not path.is_file():
-        return
+    edges = read_subspace_edges(run_directory / "subspace_edges.csv", max_time_s)
+    if edges:
+        figure = subspace_edge_figure(edges)
+        figure.savefig(str(run_directory / "edge_error.png"), dpi=160)
+        plt.close(figure)
+
+
+def read_subspace_edges(path: Path, max_time_s: Optional[float] = None):
     edges: DefaultDict[EdgeKey, List[Tuple[float, float]]] = defaultdict(list)
+    if not path.is_file():
+        return edges
     with path.open(newline="", encoding="utf-8") as source:
         for row in csv.DictReader(source):
             time_s = float(row["time_s"])
@@ -466,8 +472,12 @@ def _plot_subspace_edges(
                 else float("nan")
             )
             edges[(row["source_id"], row["target_id"])].append((time_s, error))
-    if not edges:
-        return
+    return edges
+
+
+def subspace_edge_figure(edges, *, legend=True):
+    import matplotlib.pyplot as plt
+
     with plt.rc_context({"font.size": 30}):
         figure, axis = plt.subplots(figsize=(12, 9))
         for index, (edge, points) in enumerate(sorted(edges.items())):
@@ -483,10 +493,41 @@ def _plot_subspace_edges(
         axis.set_ylabel("Normalized constraint error")
         axis.set_ylim(0.0, 1.0)
         axis.grid(True, linestyle="--", alpha=0.4)
-        axis.legend(loc="upper right", fontsize=18, ncol=3)
+        if legend:
+            axis.legend(loc="upper right", fontsize=18, ncol=3)
         figure.tight_layout()
-        figure.savefig(str(run_directory / "edge_error.png"), dpi=160)
-        plt.close(figure)
+    return figure
+
+
+def subspace_rms_figure(subspace_summary, *, legend=False):
+    import matplotlib.pyplot as plt
+
+    # Allow vertical space for the enlarged constraint-error label.
+    figure, axes = plt.subplots(1, 1, figsize=(10, 9), squeeze=False)
+    axis = axes[0][0]
+    # Empty active graphs remain gaps in the RMS curve.
+    axis.plot(
+        [row["time_s"] for row in subspace_summary],
+        [row.get("subspace_edge_rms", float("nan")) for row in subspace_summary],
+        color="black",
+        linewidth=2.0,
+        label="Global RMS" if legend else None,
+    )
+    axis.set_xlabel("time (s)")
+    axis.set_ylabel("Normalized constraint error (RMS)")
+    axis.set_ylim(0.0, 1.0)
+    axis.grid(True, linestyle="--", alpha=0.4)
+    if legend:
+        axis.legend(loc="upper right")
+    # Scale axis labels and tick labels from their configured font sizes.
+    for text in (
+        [axis.xaxis.label, axis.yaxis.label]
+        + axis.get_xticklabels()
+        + axis.get_yticklabels()
+    ):
+        text.set_fontsize(text.get_fontsize() * 3.0)
+    figure.tight_layout()
+    return figure
 
 
 def _plot(
@@ -511,28 +552,7 @@ def _plot(
             row for row in subspace_summary if row["time_s"] <= max_time_s
         ]
     if subspace_summary:
-        # Allow vertical space for the enlarged constraint-error label.
-        figure, axes = plt.subplots(1, 1, figsize=(10, 9), squeeze=False)
-        axis = axes[0][0]
-        # Empty active graphs remain gaps in the RMS curve.
-        axis.plot(
-            [row["time_s"] for row in subspace_summary],
-            [row.get("subspace_edge_rms", float("nan")) for row in subspace_summary],
-            color="black",
-            linewidth=2.0,
-        )
-        axis.set_xlabel("time (s)")
-        axis.set_ylabel("Normalized constraint error (RMS)")
-        axis.set_ylim(0.0, 1.0)
-        axis.grid(True, linestyle="--", alpha=0.4)
-        # Scale axis labels and tick labels from their configured font sizes.
-        for text in (
-            [axis.xaxis.label, axis.yaxis.label]
-            + axis.get_xticklabels()
-            + axis.get_yticklabels()
-        ):
-            text.set_fontsize(text.get_fontsize() * 3.0)
-        figure.tight_layout()
+        figure = subspace_rms_figure(subspace_summary)
         figure.savefig(str(run_directory / "analysis.png"), dpi=160)
         plt.close(figure)
         _plot_subspace_edges(run_directory, max_time_s)
@@ -547,6 +567,16 @@ def _plot(
             edge: [row for row in rows if row["time_s"] <= max_time_s]
             for edge, rows in (bearing_edges or {}).items()
         }
+    figure, _ = bearing_figure(vehicles, bearing_edges, analysis)
+    figure.savefig(str(run_directory / "analysis.png"), dpi=160)
+    plt.close(figure)
+
+
+def bearing_figure(vehicles, bearing_edges, analysis, *, legend=True):
+    """Create the Bearing report and associate its data curves with recorded times."""
+    import matplotlib.pyplot as plt
+
+    timed_curves = []
     edge_rows = bearing_edges or defaultdict(list)
     grouped_edges = _edges_by_source(edge_rows)
     panel_count = 2 + len(grouped_edges)
@@ -563,11 +593,12 @@ def _plot(
     global_error_axes = axes[1]
 
     for vehicle_id, rows in sorted(vehicles.items()):
-        trajectory_axes.plot(
+        line, = trajectory_axes.plot(
             [row["x_m"] for row in rows],
             [row["y_m"] for row in rows],
             label=vehicle_id,
         )
+        timed_curves.append((line, [row["time_s"] for row in rows]))
 
     for axes_index, (source_id, outgoing_edges) in enumerate(
         sorted(grouped_edges.items()),
@@ -575,7 +606,7 @@ def _plot(
     ):
         edge_axes = axes[axes_index]
         for target_id, rows in outgoing_edges:
-            edge_axes.plot(
+            line, = edge_axes.plot(
                 [row["time_s"] for row in rows],
                 [
                     (
@@ -588,6 +619,7 @@ def _plot(
                 ],
                 label=source_id + "->" + target_id,
             )
+            timed_curves.append((line, list(line.get_xdata())))
         edge_axes.set_title(source_id + " outgoing bearing errors")
         edge_axes.set_xlabel("time (s)")
         edge_axes.set_ylabel("error (deg)")
@@ -601,13 +633,14 @@ def _plot(
         if error_rad is not None
     ]
     if valid_global_points:
-        global_error_axes.plot(
+        line, = global_error_axes.plot(
             [time_s for time_s, _ in valid_global_points],
             [degrees(float(value)) for _, value in valid_global_points],
             color="black",
             linewidth=2.0,
             label="global edge L2",
         )
+        timed_curves.append((line, list(line.get_xdata())))
 
     if analysis is not None:
         global_metrics = analysis.get("bearing_global", {})
@@ -675,13 +708,12 @@ def _plot(
     for axes_item in axes[:panel_count]:
         axes_item.grid(True, linestyle="--", alpha=0.4)
         handles, labels = axes_item.get_legend_handles_labels()
-        if handles:
+        if legend and handles:
             axes_item.legend(handles, labels, loc="best")
     for axes_item in axes[panel_count:]:
         axes_item.set_visible(False)
     figure.tight_layout()
-    figure.savefig(str(run_directory / "analysis.png"), dpi=160)
-    plt.close(figure)
+    return figure, timed_curves
 
 
 def main() -> None:

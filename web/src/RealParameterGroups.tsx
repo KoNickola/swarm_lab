@@ -235,7 +235,7 @@ export default function RealParameterGroups(props: Props) {
         />
         <p className="field-help">留空持续运行；配置时长仅作用于编队实验。</p>
         {check(
-          "动捕丢失停车（实车模式固定启用）",
+          "反馈丢失停车（网页实验固定启用）",
           ["runtime", "stop_on_loss_of_mocap"],
           true,
         )}
@@ -309,13 +309,7 @@ export default function RealParameterGroups(props: Props) {
         )}
       </Group>
       {config.algorithm === "subspace" && <TaskMotionEditor key={props.configModule} {...props} />}
-      <Group title="动捕与通信">
-        <Field
-          {...props}
-          label="动捕话题前缀"
-          path={["runtime", "mocap_prefix"]}
-          type="text"
-        />
+      <Group title="底盘通信">
         {numeric("runtime", [
           {
             key: "udp_port",
@@ -335,9 +329,6 @@ export default function RealParameterGroups(props: Props) {
             type="text"
           />
         ))}
-        <p className="field-help">
-          ROS Master 地址与网卡地址使用服务进程的环境变量；网页不切换主机网络。
-        </p>
       </Group>
       <Group title="底盘控制与 PID">
         <p className="field-help">

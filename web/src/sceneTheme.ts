@@ -1,3 +1,12 @@
+export const COLORS = [
+  "#71dfbc",
+  "#86aaff",
+  "#e8b975",
+  "#cf9bf5",
+  "#f184a1",
+  "#78d3e4",
+];
+
 const tokenNames = {
   background: "--color-map",
   floor: "--color-map-floor",
@@ -6,6 +15,7 @@ const tokenNames = {
   boundary: "--color-map-boundary",
   axisX: "--color-map-axis-x",
   axisY: "--color-map-axis-y",
+  axisZ: "--color-map-axis-z",
   topology: "--color-map-topology",
   obstacle: "--color-map-obstacle",
   obstacleEdge: "--color-map-obstacle-edge",

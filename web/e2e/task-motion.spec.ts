@@ -1,6 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { expect, test, type Page } from "@playwright/test";
 
+async function exportConfig(page: Page) {
+  const downloading = page.waitForEvent("download");
+  await page.getByRole("button", { name: "导出 JSON", exact: true }).click();
+  const download = await downloading;
+  const path = await download.path();
+  if (!path) throw new Error("未找到导出的配置文件");
+  return path;
+}
+
 const configs = JSON.parse(execFileSync("python3", ["-c", `
 import json
 from swarm.web_bridge.configuration import configure, plain
@@ -11,7 +20,7 @@ async function mockTasks(page: Page) {
   const applied: any[] = [];
   const commands: string[] = [];
   const state = {
-    schemaVersion: 1, configModule: "flyingwing", config: structuredClone(configs.flyingwing),
+    schemaVersion: 1, experimentMode: "simulation", configModule: "flyingwing", config: structuredClone(configs.flyingwing),
     revision: 1, connected: false, armed: false, mode: "idle", elapsed: 0,
     stage: null, edges: [], events: [], fault: "", motion: null, leaseOwner: "",
     monitorOnly: true, worldFrame: "world", arenaLimit: 2, mocapTimeoutS: 0.5, leaseTimeoutS: 2,
@@ -48,7 +57,8 @@ print(json.dumps(plain(configure(value['module'], value['config']))))
     }
     if (url.pathname === "/api/heartbeat") result = { ok: true };
     if (url.pathname === "/api/command") {
-      commands.push(body.action);
+      if (body.action === "switch-experiment") state.experimentMode = body.mode;
+      else commands.push(body.action);
       if (body.action === "connect") state.connected = true;
       if (body.action === "disconnect") state.connected = false;
     }
@@ -59,13 +69,13 @@ print(json.dumps(plain(configure(value['module'], value['config']))))
 
 async function openTasks(page: Page, module = "flyingwing", mobile = false) {
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   if (mobile) await page.getByRole("button", { name: "配置面板", exact: true }).click();
   if (module !== "flyingwing") await page.getByLabel("Python 实验配置", { exact: true }).selectOption(module);
   await page.getByText("任务运动设计", { exact: true }).click();
 }
 
-test("原始任务树可编辑目标、坐标轴和超时，草稿恢复后经真实 Bridge 应用", async ({ page }) => {
+test("原始任务树可编辑目标、坐标轴和超时，JSON 恢复后经真实 Bridge 应用", async ({ page }) => {
   const mock = await mockTasks(page);
   await openTasks(page);
   await expect(page.getByLabel("启用闭环目标任务", { exact: true })).toBeChecked();
@@ -77,11 +87,11 @@ test("原始任务树可编辑目标、坐标轴和超时，草稿恢复后经�
   await expect(page.getByLabel("目标坐标 Y / m", { exact: true })).toHaveCount(0);
   await page.getByLabel("目标超时 / s", { exact: true }).fill("");
   await page.getByLabel("目标权重", { exact: true }).fill("2.4");
-  await page.getByRole("button", { name: "保存草稿", exact: true }).click();
+  const exported = await exportConfig(page);
   await x.fill("0.8");
-  await page.getByRole("button", { name: "载入草稿", exact: true }).click();
+  await page.getByLabel("导入实验配置文件", { exact: true }).setInputFiles(exported);
   await expect(x).toHaveValue("0.35");
-  await page.getByRole("button", { name: "校验并应用真实配置", exact: true }).click();
+  await page.getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
   await expect.poll(() => mock.applied.length).toBe(1);
   const goal = mock.state.config.subspace_control.task_feedback.program.children[0].children[0];
   expect(goal.target).toEqual([0.35]);
@@ -97,7 +107,7 @@ test("无模态配置可启用任务并添加、重排、转换和删除嵌套�
   await page.getByLabel("启用闭环目标任务", { exact: true }).check();
   await page.getByLabel("新增任务类型", { exact: true }).selectOption("parallel");
   await page.getByRole("button", { name: "添加任务", exact: true }).click();
-  const apply = page.getByRole("button", { name: "校验并应用真实配置", exact: true });
+  const apply = page.getByRole("button", { name: "校验并应用实验配置", exact: true });
   await expect(apply).toBeDisabled();
   await page.getByLabel("新增任务类型", { exact: true }).selectOption("node_position");
   await page.getByRole("button", { name: "添加任务", exact: true }).click();
@@ -130,13 +140,13 @@ test("投影轴校验和完整 JSON 与任务控件双向同步", async ({ page 
   await page.getByRole("button", { name: /选择任务 .*投影间距.*left_span/ }).click();
   const axis = page.getByLabel("投影轴 X", { exact: true });
   await axis.fill("0");
-  const apply = page.getByRole("button", { name: "校验并应用真实配置", exact: true });
+  const apply = page.getByRole("button", { name: "校验并应用实验配置", exact: true });
   await expect(apply).toBeDisabled();
   await expect(page.locator(".task-error")).toContainText("非零向量");
   await axis.fill("1");
   await page.getByLabel("目标距离 / m", { exact: true }).fill("0.75");
-  await page.getByText("完整真实配置 JSON", { exact: true }).click();
-  const editor = page.getByLabel("完整真实配置 JSON", { exact: true });
+  await page.getByText("完整实验配置 JSON", { exact: true }).click();
+  const editor = page.getByLabel("完整实验配置 JSON", { exact: true });
   const value = JSON.parse(await editor.inputValue());
   const goal = value.subspace_control.task_feedback.program.children[0].children[1].children[1].children[0];
   expect(goal.target).toBe(0.75);
@@ -154,16 +164,16 @@ test("时间函数引用保留，切换闭环任务后可恢复原系数", async
   await expect(page.getByLabel("模态 1系数类型", { exact: true })).toHaveValue("segments");
   await expect(page.getByLabel("模态 1时间段 2系数", { exact: true })).toHaveValue("-0.2");
   await enabled.check();
-  await page.getByRole("button", { name: "校验并应用真实配置", exact: true }).click();
+  await page.getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
   await expect.poll(() => mock.applied.length).toBe(1);
   await enabled.uncheck();
-  await page.getByRole("button", { name: "校验并应用真实配置", exact: true }).click();
+  await page.getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
   await expect.poll(() => mock.applied.length).toBe(2);
   expect(mock.state.config.subspace_control.coefficients).toEqual(configs.subspace_four_square.subspace_control.coefficients);
   expect(mock.state.config.subspace_control.task_feedback).toBeNull();
 });
 
-test("分段时间函数校验、草稿、导入导出与闭环切换后仍可经 Bridge 应用", async ({ page }) => {
+test("分段时间函数校验、JSON 导入导出与闭环切换后仍可经 Bridge 应用", async ({ page }) => {
   const mock = await mockTasks(page);
   await openTasks(page, "subspace_four_square");
   const type = page.getByLabel("模态 1系数类型", { exact: true });
@@ -178,7 +188,7 @@ test("分段时间函数校验、草稿、导入导出与闭环切换后仍可�
   const mode = page.locator(".time-mode").first();
   await mode.locator(".time-segment").nth(1).locator("summary").click();
   await page.getByLabel("模态 1时间段 2开始 / s", { exact: true }).fill("2");
-  const apply = page.getByRole("button", { name: "校验并应用真实配置", exact: true });
+  const apply = page.getByRole("button", { name: "校验并应用实验配置", exact: true });
   await expect(apply).toBeDisabled();
   await page.getByLabel("模态 1时间段 2开始 / s", { exact: true }).fill("3");
   await page.getByLabel("模态 1时间段 2结束 / s", { exact: true }).fill("5");
@@ -186,9 +196,9 @@ test("分段时间函数校验、草稿、导入导出与闭环切换后仍可�
   await page.getByLabel("模态 1时间段 2渐变曲线", { exact: true }).selectOption("linear");
   await page.getByLabel("模态 1时间段 2渐变 / s", { exact: true }).fill("0.25");
   await expect(apply).toBeEnabled();
-  await page.getByRole("button", { name: "保存草稿", exact: true }).click();
+  const exported = await exportConfig(page);
   await type.selectOption("fixed");
-  await page.getByRole("button", { name: "载入草稿", exact: true }).click();
+  await page.getByLabel("导入实验配置文件", { exact: true }).setInputFiles(exported);
   await expect(type).toHaveValue("segments");
   const downloadPromise = page.waitForEvent("download");
   await page.getByRole("button", { name: "导出 JSON", exact: true }).click();
@@ -196,7 +206,7 @@ test("分段时间函数校验、草稿、导入导出与闭环切换后仍可�
   const path = await download.path();
   expect(path).toBeTruthy();
   await type.selectOption("sine");
-  await page.getByLabel("导入真实配置文件", { exact: true }).setInputFiles(path!);
+  await page.getByLabel("导入实验配置文件", { exact: true }).setInputFiles(path!);
   await expect(type).toHaveValue("segments");
   await apply.click();
   await expect.poll(() => mock.applied.length).toBe(1);
@@ -213,25 +223,25 @@ test("分段时间函数校验、草稿、导入导出与闭环切换后仍可�
   await expect.poll(() => mock.applied.length).toBe(3);
   expect(mock.state.config.subspace_control.coefficients[0]).toEqual(spec);
   await page.reload();
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   await page.getByText("任务运动设计", { exact: true }).click();
   await expect(page.getByLabel("模态 1系数类型", { exact: true })).toHaveValue("segments");
   expect(mock.commands).toEqual([]);
 });
 
-test("正弦参数与 JSON 同步、可恢复 Python 引用，连接后时间函数只读", async ({ page }) => {
+test("正弦参数与 JSON 同步、可恢复 Python 引用，监测期间时间函数可编辑", async ({ page }) => {
   const mock = await mockTasks(page);
   await openTasks(page, "subspace_four_square");
   const type = page.getByLabel("模态 1系数类型", { exact: true });
   await type.selectOption("sine");
   await page.getByLabel("模态 1振幅", { exact: true }).fill("0.08");
   await page.getByLabel("模态 1周期 / s", { exact: true }).fill("0");
-  const apply = page.getByRole("button", { name: "校验并应用真实配置", exact: true });
+  const apply = page.getByRole("button", { name: "校验并应用实验配置", exact: true });
   await expect(apply).toBeDisabled();
   await page.getByLabel("模态 1周期 / s", { exact: true }).fill("6");
   await page.getByLabel("模态 1相位 / rad", { exact: true }).fill("1.2");
-  await page.getByText("完整真实配置 JSON", { exact: true }).click();
-  const editor = page.getByLabel("完整真实配置 JSON", { exact: true });
+  await page.getByText("完整实验配置 JSON", { exact: true }).click();
+  const editor = page.getByLabel("完整实验配置 JSON", { exact: true });
   const raw = JSON.parse(await editor.inputValue());
   expect(raw.subspace_control.coefficients[0].$time_function.amplitude).toBe(0.08);
   raw.subspace_control.coefficients[0].$time_function.offset = 0.02;
@@ -248,25 +258,25 @@ test("正弦参数与 JSON 同步、可恢复 Python 引用，连接后时间函
   await apply.click();
   await expect.poll(() => mock.applied.length).toBe(3);
   await page.getByRole("button", { name: "连接动捕", exact: true }).click();
-  await expect(type).toBeDisabled();
-  await expect(page.getByLabel("模态 1振幅", { exact: true })).toBeDisabled();
+  await expect(type).toBeEnabled();
+  await expect(page.getByLabel("模态 1振幅", { exact: true })).toBeEnabled();
   expect(mock.commands).toEqual(["connect"]);
 });
 
 test("畸形时间段在 JSON 编辑时提示校验错误，修正类型后可继续配置", async ({ page }) => {
   await mockTasks(page);
   await openTasks(page, "subspace_four_square");
-  await page.getByText("完整真实配置 JSON", { exact: true }).click();
-  const editor = page.getByLabel("完整真实配置 JSON", { exact: true });
+  await page.getByText("完整实验配置 JSON", { exact: true }).click();
+  const editor = page.getByLabel("完整实验配置 JSON", { exact: true });
   const config = JSON.parse(await editor.inputValue());
   config.subspace_control.coefficients[0] = { $time_function: { kind: "segments", repeat_s: null,
     segments: [{ start_s: { invalid: true }, end_s: 3, value: 0.1, ramp_s: 0.2, curve: "cosine" }] } };
   await editor.fill(JSON.stringify(config));
-  await expect(page.getByRole("button", { name: "校验并应用真实配置", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "校验并应用实验配置", exact: true })).toBeDisabled();
   await expect(page.locator(".task-error")).toContainText("数值必须有限");
   await page.getByLabel("模态 1系数类型", { exact: true }).selectOption("fixed");
   await expect(page.getByLabel("模态 1 固定系数", { exact: true })).toHaveValue("0");
-  await expect(page.getByRole("button", { name: "校验并应用真实配置", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "校验并应用实验配置", exact: true })).toBeEnabled();
 });
 
 test("原 Python 分段函数直接载入原参数，编辑、恢复与应用不改变其他模态", async ({ page }) => {
@@ -287,11 +297,11 @@ test("原 Python 分段函数直接载入原参数，编辑、恢复与应用不
   await page.getByRole("button", { name: "模态 1恢复配置中的时间函数", exact: true }).click();
   await expect(speed).toHaveValue("-0.2");
   await speed.fill("-0.12");
-  await page.getByRole("button", { name: "保存草稿", exact: true }).click();
+  const exported = await exportConfig(page);
   await speed.fill("-0.08");
-  await page.getByRole("button", { name: "载入草稿", exact: true }).click();
+  await page.getByLabel("导入实验配置文件", { exact: true }).setInputFiles(exported);
   await expect(speed).toHaveValue("-0.12");
-  await page.getByRole("button", { name: "校验并应用真实配置", exact: true }).click();
+  await page.getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
   await expect.poll(() => mock.applied.length).toBe(1);
   expect(mock.state.config.subspace_control.coefficients[0].$time_function.segments[1].value).toBe(-0.12);
   expect(mock.state.config.subspace_control.coefficients.slice(1)).toEqual(configs.subspace_four_square.subspace_control.coefficients.slice(1));
@@ -308,7 +318,7 @@ test("持续运行末段可编辑，循环校验明确，平移函数保留时�
   await expect(page.getByLabel("模态 1时间段 2开始 / s", { exact: true })).toHaveValue("5");
   await expect(page.getByLabel("模态 1时间段 2系数", { exact: true })).toHaveValue("0.2");
   await page.getByLabel("模态 1循环周期 / s", { exact: true }).fill("12");
-  const apply = page.getByRole("button", { name: "校验并应用真实配置", exact: true });
+  const apply = page.getByRole("button", { name: "校验并应用实验配置", exact: true });
   await expect(apply).toBeDisabled();
   await expect(page.locator(".task-error")).toContainText("最后一段");
   await end.fill("10");
@@ -334,7 +344,7 @@ test("切换同名实验模块后，恢复函数使用当前模块的来源", as
   await speed.fill("0.12");
   await page.getByRole("button", { name: "模态 1恢复配置中的时间函数", exact: true }).click();
   await expect(speed).toHaveValue("0.2");
-  await page.getByRole("button", { name: "校验并应用真实配置", exact: true }).click();
+  await page.getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
   await expect.poll(() => mock.applied.length).toBe(1);
   expect(mock.state.config.subspace_control.coefficients).toEqual(configs.subspace_two_y.subspace_control.coefficients);
 });
@@ -365,7 +375,7 @@ for (const width of [320, 375, 414, 768]) {
   });
 }
 
-test("释放目标可逐字输入多个 ID，连接后参数只读但任务树可浏览", async ({ page }) => {
+test("释放目标可逐字输入多个 ID，监测期间任务参数可编辑", async ({ page }) => {
   const mock = await mockTasks(page);
   await openTasks(page);
   await page.getByLabel("新增任务类型", { exact: true }).selectOption("release");
@@ -373,13 +383,13 @@ test("释放目标可逐字输入多个 ID，连接后参数只读但任务树�
   const ids = page.getByLabel("释放目标 ID（逗号分隔）", { exact: true });
   await ids.pressSequentially("anchor,left_span");
   await expect(ids).toHaveValue("anchor,left_span");
-  await page.getByRole("button", { name: "校验并应用真实配置", exact: true }).click();
+  await page.getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
   await expect.poll(() => mock.applied.length).toBe(1);
   expect(mock.state.config.subspace_control.task_feedback.program.children.at(-1).goal_ids).toEqual(["anchor", "left_span"]);
   await page.getByRole("button", { name: "连接动捕", exact: true }).click();
-  await expect(page.getByLabel("启用闭环目标任务", { exact: true })).toBeDisabled();
+  await expect(page.getByLabel("启用闭环目标任务", { exact: true })).toBeEnabled();
   await page.getByRole("button", { name: /选择任务 .*节点位置.*anchor/ }).click();
-  await expect(page.getByLabel("目标坐标 X / m", { exact: true })).toBeDisabled();
+  await expect(page.getByLabel("目标坐标 X / m", { exact: true })).toBeEnabled();
   expect(mock.commands).toEqual(["connect"]);
 });
 

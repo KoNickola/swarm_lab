@@ -9,6 +9,8 @@ import secrets
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from swarm.web_bridge.configuration import catalog, load_config, plain
+from swarm.web_bridge.plots import plot_export
+from swarm.web_bridge.recording import MAX_IMPORT_BYTES
 
 
 class BridgeServer(ThreadingHTTPServer):
@@ -68,6 +70,27 @@ class BridgeHandler(BaseHTTPRequestHandler):
             elif path.path == "/api/config":
                 module = parse_qs(path.query).get("module", [""])[0]
                 self._json({"module": module, "config": plain(load_config(module))})
+            elif path.path == "/api/recordings":
+                runtime = self.server.runtime
+                self._json({"runs": runtime.recording_library.list(runtime.status().get("recordingId"))})
+            elif path.path == "/api/plot":
+                runtime = self.server.runtime
+                filename, content_type, data = plot_export(
+                    runtime.recording_library, runtime.status().get("recordingId"),
+                    parse_qs(path.query, keep_blank_values=True),
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Disposition", 'attachment; filename="%s"' % filename)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(data)
+            elif path.path.startswith("/api/recordings/"):
+                runtime = self.server.runtime
+                self._json(runtime.recording_library.read(
+                    path.path[len("/api/recordings/"):], runtime.status().get("recordingId")))
             elif path.path.startswith("/api/"):
                 self._json({"error": "接口不存在"}, 404)
             else:
@@ -89,27 +112,37 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 raise ValueError("不支持分块请求")
             if self.headers.get_content_type() != "application/json":
                 raise ValueError("接口仅接受 application/json")
+            path = urlsplit(self.path).path
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 1_000_000:
-                raise ValueError("请求体长度无效或超过 1 MB")
+            max_length = MAX_IMPORT_BYTES if path == "/api/recordings/import" else 1_000_000
+            if not 0 < length <= max_length:
+                raise ValueError("导入请求超过 64 MiB" if path == "/api/recordings/import" else "请求体长度无效或超过 1 MB")
             payload = json.loads(self.rfile.read(length), parse_constant=lambda x: (_ for _ in ()).throw(ValueError(x)))
             if not isinstance(payload, dict):
                 raise ValueError("请求体必须是 JSON 对象")
-            path = urlsplit(self.path).path
+            if path == "/api/recordings/import":
+                run_id = self.server.runtime.recording_library.import_recording(
+                    payload.get("manifest"), payload.get("file_name"), payload.get("csv"))
+                self._json({"run_id": run_id}, 201)
+                return
+            # Existing HTTP clients without a mode header retain real-experiment routing.
+            experiment_mode = self.headers.get("X-Swarm-Mode", "real")
             if path == "/api/heartbeat":
-                self.server.runtime.heartbeat(client)
+                self.server.runtime.heartbeat(client, experiment_mode)
                 self._json({"ok": True})
                 return
             if path == "/api/configure":
                 action = "configure"
+            elif path == "/api/config/save":
+                action = "save-config"
             elif path == "/api/command":
                 action = payload.pop("action", "")
-                if action == "configure":
-                    raise ValueError("配置请使用 /api/configure")
+                if action in ("configure", "save-config"):
+                    raise ValueError("请使用专用配置接口")
             else:
                 self._json({"error": "接口不存在"}, 404)
                 return
-            self._json(self.server.runtime.request(action, payload, client))
+            self._json(self.server.runtime.request(action, payload, client, experiment_mode))
         except PermissionError as error:
             self._json({"error": str(error)}, 403)
         except TimeoutError:

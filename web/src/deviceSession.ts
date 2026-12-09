@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   Algorithm,
-  ExperimentDraft,
+  ExperimentMode,
   Mode,
   MotionJob,
+  Point,
   RigidBody,
   UiEvent,
 } from "./types";
-import { COLORS } from "./templates";
+import { COLORS } from "./sceneTheme";
 import type { TaskFeedback } from "./taskMotion";
 import type { ModeCoefficient, PythonCoefficient } from "./timeFunctions";
 
@@ -25,7 +26,7 @@ export interface RealConfig {
   runtime: {
     control_hz: number;
     command_speed_limit_mps: number;
-    mocap_prefix: string;
+    mocap_prefix?: string;
     udp_port: number;
     udp_timeout_s: number;
     duration_s: number | null;
@@ -46,6 +47,8 @@ export interface RealConfig {
     [key: string]: unknown;
   };
   topology: {
+    adjacency_matrix?: (number | boolean)[][];
+    bearing_matrix?: number[][][];
     leader_mask?: boolean[];
     stages?: {
       start_s: number;
@@ -58,29 +61,49 @@ export interface RealConfig {
   };
   leader_target_velocities: Record<string, unknown>;
 }
+type DeviceBody = RigidBody & {
+  frameId: string;
+  udpSent: boolean | null;
+  tracked: boolean;
+  velocityAvailable?: boolean;
+  poseHz?: number | null;
+};
+
 export interface DeviceStatus {
   schemaVersion: 1;
+  experimentMode: ExperimentMode;
+  rosVersion?: 1 | 2;
   connected: boolean;
   armed: boolean;
   mode: Mode;
   configModule: string;
   config: RealConfig;
   revision: number;
-  bodies: (RigidBody & {
-    frameId: string;
-    udpSent: boolean | null;
-    tracked: boolean;
-  })[];
+  bodies: DeviceBody[];
+  mocap?: { topicPrefix: string; rigidBodyIds: string[]; bodies: DeviceBody[] };
   edges: [string, string][];
   stage: number | null;
+  formationPreview?: Record<string, Point> | null;
   elapsed: number;
   motion: MotionJob | null;
   events: UiEvent[];
   fault: string;
   leaseOwner: string | null;
   monitorOnly: boolean;
+  controlFeedbackProblem?: string;
   worldFrame: string;
   arenaLimit: number;
+  arenaLimits?: Point;
+  recordingId?: string | null;
+  activeRecording?: { fileName: string; path: string; sampleHz: number } | null;
+  recordingOptions?: {
+    destinations: { id: string; path: string }[];
+    defaultSampleHz: number;
+    sampleRates: number[];
+  };
+  recordingStopping?: boolean;
+  recordingError?: string;
+  lastRecordingId?: string | null;
   mocapTimeoutS: number;
   leaseTimeoutS: number;
 }
@@ -92,41 +115,7 @@ export interface CatalogEntry {
   error?: string;
 }
 
-/** Display-only summary; real commands always use the server's Python configuration. */
-export function summarizeConfig(config: RealConfig): ExperimentDraft {
-  return {
-    name: config.name,
-    template: "triangle",
-    algorithm: config.algorithm,
-    controlHz: config.runtime.control_hz,
-    speedLimit: config.runtime.command_speed_limit_mps,
-    spacing: 1,
-    gain:
-      config.algorithm === "subspace"
-        ? config.subspace_control.k
-        : config.algorithm === "bearing_projection"
-          ? config.formation_control.projection_k_p
-          : config.formation_control.k_p,
-    freeX: 0,
-    freeY: 0,
-    biasX: 0,
-    biasY: 0,
-    switching: Boolean(config.topology.stages?.length),
-    repeatPeriod: config.topology.repeat_period_s ?? null,
-    stages: (config.topology.stages ?? []).map((stage, index) => ({
-      name: `阶段 ${index + 1}`,
-      startS: stage.start_s,
-      pattern: "ring",
-    })),
-    vehicles: config.vehicles.map((vehicle) => ({
-      id: vehicle.vehicle_id,
-      address: vehicle.address,
-      role: vehicle.role,
-    })),
-  };
-}
-
-async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
+export async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
     cache: "no-store",
     signal: AbortSignal.timeout(init?.method ? 14_000 : 4000),
@@ -142,16 +131,25 @@ async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 function decorateStatus(status: DeviceStatus): DeviceStatus {
+  const bodies = status.bodies.map((body, i) => ({
+    ...body,
+    color: COLORS[i % COLORS.length],
+  }));
   return {
     ...status,
-    bodies: status.bodies.map((body, i) => ({
-      ...body,
-      color: COLORS[i % COLORS.length],
-    })),
+    bodies,
+    mocap: status.mocap && {
+      ...status.mocap,
+      bodies: status.mocap.bodies.map((body, i) => ({
+        ...body,
+        color: bodies.find((participant) => participant.id === body.id)?.color
+          ?? COLORS[i % COLORS.length],
+      })),
+    },
   };
 }
 
-export function useDeviceSession(enabled: boolean) {
+export function useDeviceSession() {
   const [status, setStatus] = useState<DeviceStatus | null>(null);
   const [catalog, setCatalog] = useState<CatalogEntry[]>([]);
   const [error, setError] = useState("");
@@ -160,46 +158,64 @@ export function useDeviceSession(enabled: boolean) {
   const [localEvents, setLocalEvents] = useState<UiEvent[]>([]);
   const client = useRef(crypto.randomUUID());
   const token = useRef("");
-  const statusRef = useRef(status);
-  statusRef.current = status;
+  const statusRef = useRef<DeviceStatus | null>(null);
+  const pollEpoch = useRef(0);
+  const experimentMode = status?.experimentMode ?? "simulation";
+
+  const acceptStatus = useCallback((next: DeviceStatus) => {
+    if (next.experimentMode !== "simulation" && next.experimentMode !== "real") {
+      throw new Error("本机实验服务版本不匹配，请重启网页服务");
+    }
+    const decorated = decorateStatus(next);
+    statusRef.current = decorated;
+    setStatus(decorated);
+  }, []);
 
   const headers = useCallback(
-    () => ({
+    (mode: ExperimentMode) => ({
       "Content-Type": "application/json",
       "X-Swarm-Token": token.current,
       "X-Swarm-Client": client.current,
+      "X-Swarm-Mode": mode,
     }),
     [],
   );
 
   const command = useCallback(
     async (action: string, payload: Record<string, unknown> = {}) => {
-      if (!token.current) {
-        setError("实车接口尚未连接");
+      const stopping = action === "stop" || action === "estop";
+      if (!token.current && !stopping) {
+        setError("本机实验服务尚未连接");
         return false;
       }
       setPending((n) => n + 1);
       try {
+        const mode = statusRef.current?.experimentMode ?? experimentMode;
+        const requestHeaders = headers(mode);
+        if (stopping && !requestHeaders["X-Swarm-Token"]) {
+          const session = await jsonRequest<{ token: string }>("/api/session");
+          requestHeaders["X-Swarm-Token"] = session.token;
+        }
         const next = await jsonRequest<DeviceStatus>("/api/command", {
           method: "POST",
-          headers: headers(),
+          headers: requestHeaders,
           body: JSON.stringify({ action, ...payload }),
         });
-        setStatus(decorateStatus(next));
+        pollEpoch.current += 1;
+        acceptStatus(next);
         setError("");
         return true;
       } catch (error) {
-        setError((error as Error).message);
+        setError(stopping ? `停车请求失败：${(error as Error).message}` : (error as Error).message);
         return false;
       } finally {
         setPending((n) => n - 1);
       }
     },
-    [headers],
+    [acceptStatus, experimentMode, headers],
   );
 
   useEffect(() => {
-    if (!enabled) return;
     let disposed = false;
     let timer: number;
     setAvailable(false);
@@ -208,40 +224,44 @@ export function useDeviceSession(enabled: boolean) {
         if (!token.current) {
           const session = await jsonRequest<{ token: string }>("/api/session");
           if (disposed) return;
-          token.current = session.token;
           const list = await jsonRequest<{ configs: CatalogEntry[] }>(
             "/api/catalog",
           );
           if (disposed) return;
+          token.current = session.token;
           setCatalog(list.configs);
         }
+        const epoch = pollEpoch.current;
         const next = await jsonRequest<DeviceStatus>("/api/state");
         if (disposed) return;
-        setStatus(decorateStatus(next));
+        if (epoch === pollEpoch.current) acceptStatus(next);
+        setError((current) => current.startsWith("实验服务断开：") ? "" : current);
         setAvailable(true);
       } catch (error) {
         if (disposed) return;
         setAvailable(false);
         token.current = "";
-        setError(`设备接口断开：${(error as Error).message}`);
+        setError(`实验服务断开：${(error as Error).message}`);
       }
       if (!disposed) timer = window.setTimeout(poll, 150);
     };
     void poll();
     const heartbeat = window.setInterval(() => {
-      if (token.current && statusRef.current?.armed) {
+      const current = statusRef.current;
+      if (token.current && current?.armed && current.leaseOwner === client.current) {
         void jsonRequest("/api/heartbeat", {
           method: "POST",
-          headers: headers(),
+          headers: headers(current.experimentMode),
           body: "{}",
         }).catch(() => {});
       }
     }, 400);
     const stop = () => {
-      if (token.current && statusRef.current?.armed) {
+      const current = statusRef.current;
+      if (token.current && current?.armed && current.leaseOwner === client.current) {
         void fetch("/api/command", {
           method: "POST",
-          headers: headers(),
+          headers: headers(current.experimentMode),
           body: JSON.stringify({ action: "stop" }),
           keepalive: true,
         }).catch(() => {});
@@ -260,22 +280,35 @@ export function useDeviceSession(enabled: boolean) {
       document.removeEventListener("visibilitychange", visibility);
       stop();
     };
-  }, [enabled, headers]);
+  }, [acceptStatus, headers]);
 
   const configure = async (module: string, config: RealConfig) => {
     setPending((n) => n + 1);
     try {
       const next = await jsonRequest<DeviceStatus>("/api/configure", {
         method: "POST",
-        headers: headers(),
+        headers: headers(experimentMode),
         body: JSON.stringify({ module, config }),
       });
-      setStatus(decorateStatus(next));
+      pollEpoch.current += 1;
+      acceptStatus(next);
       setError("");
       return true;
     } catch (error) {
       setError((error as Error).message);
       return false;
+    } finally {
+      setPending((n) => n - 1);
+    }
+  };
+  const saveConfig = async (module: string, config: RealConfig) => {
+    setPending((n) => n + 1);
+    try {
+      await jsonRequest<DeviceStatus>("/api/config/save", {
+        method: "POST",
+        headers: headers(experimentMode),
+        body: JSON.stringify({ module, config }),
+      });
     } finally {
       setPending((n) => n - 1);
     }
@@ -298,11 +331,11 @@ export function useDeviceSession(enabled: boolean) {
     status,
     catalog,
     error,
-    setError,
     available,
     busy: pending > 0,
     command,
     configure,
+    saveConfig,
     loadConfig,
     log,
     events,

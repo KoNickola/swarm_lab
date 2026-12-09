@@ -1,6 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { expect, test, type Page } from "@playwright/test";
 
+async function exportConfig(page: Page) {
+  const downloading = page.waitForEvent("download");
+  await page.getByRole("button", { name: "导出 JSON", exact: true }).click();
+  const download = await downloading;
+  const path = await download.path();
+  if (!path) throw new Error("未找到导出的配置文件");
+  return path;
+}
+
 // Fixtures are read from the current Python modules without initializing ROS or UDP.
 const configs = JSON.parse(
   execFileSync(
@@ -19,9 +28,12 @@ print(json.dumps({name: plain(configure(name)) for name in ['bearing_three', 'sw
 
 async function mockDevice(page: Page) {
   const commands: { action: string; [key: string]: unknown }[] = [];
+  const savedConfigs = structuredClone(configs);
   const applied: unknown[] = [];
   const state = {
     schemaVersion: 1,
+    experimentMode: "simulation",
+    rosVersion: 1,
     connected: false,
     armed: false,
     mode: "idle",
@@ -39,6 +51,7 @@ async function mockDevice(page: Page) {
     motion: null,
     leaseOwner: "",
     monitorOnly: false,
+    controlFeedbackProblem: undefined as string | undefined,
     worldFrame: "world",
     arenaLimit: 2,
     mocapTimeoutS: 0.5,
@@ -81,8 +94,11 @@ async function mockDevice(page: Page) {
     if (url.pathname === "/api/config")
       value = {
         module: url.searchParams.get("module"),
-        config: configs[url.searchParams.get("module")!],
+        config: savedConfigs[url.searchParams.get("module")!],
       };
+    if (url.pathname === "/api/config/save") {
+      savedConfigs[body.module] = body.config;
+    }
     if (url.pathname === "/api/configure") {
       applied.push(body);
       state.config = body.config;
@@ -91,9 +107,13 @@ async function mockDevice(page: Page) {
     }
     if (url.pathname === "/api/heartbeat") value = { ok: true };
     if (url.pathname === "/api/command") {
-      commands.push(body);
+      if (body.action !== "switch-experiment") commands.push(body);
       switch (body.action) {
+        case "switch-experiment":
+          state.experimentMode = body.mode;
+          break;
         case "connect":
+          state.rosVersion = body.rosVersion ?? 1;
           state.connected = true;
           state.bodies.forEach((b: { online: boolean; tracked: boolean }) => {
             b.online = b.tracked = true;
@@ -102,17 +122,19 @@ async function mockDevice(page: Page) {
         case "disconnect":
           state.connected = state.armed = false;
           break;
-        case "arm":
+        case "start":
           state.armed = true;
           state.leaseOwner = request.headers()["x-swarm-client"];
-          break;
-        case "start":
           state.mode = "running";
           break;
         case "move":
+          state.armed = true;
+          state.leaseOwner = request.headers()["x-swarm-client"];
           state.mode = "moving";
           break;
         case "reset":
+          state.armed = true;
+          state.leaseOwner = request.headers()["x-swarm-client"];
           state.mode = "resetting";
           break;
         case "stop":
@@ -136,22 +158,22 @@ async function mockDevice(page: Page) {
 test("车辆编号自动同步 IP 和引用，重复编号阻止应用，提交通过真实 Bridge 校验", async ({ page }) => {
   const mock = await mockDevice(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   const first = page.getByLabel("槽位 1 车辆编号", { exact: true });
   const second = page.getByLabel("槽位 2 车辆编号", { exact: true });
   await first.fill("car6");
-  const apply = page.getByRole("button", { name: "校验并应用真实配置", exact: true });
+  const apply = page.getByRole("button", { name: "校验并应用实验配置", exact: true });
   await expect(apply).toBeDisabled();
-  await expect(page.getByRole("button", { name: "保存草稿", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "保存至 Python 文件", exact: true })).toBeDisabled();
   await expect(page.getByRole("button", { name: "更新车辆映射", exact: true })).toHaveCount(0);
   await expect(page.locator("#real-mapping-help")).toContainText("车辆编号不能重复");
   expect(mock.applied).toHaveLength(0);
   await second.fill("car3");
   await page.getByLabel("槽位 3 车辆编号", { exact: true }).fill("car9");
-  await expect(page.getByLabel("car6 真实角色", { exact: true })).toHaveValue("leader");
-  await expect(page.getByLabel("car3 真实角色", { exact: true })).toHaveValue("follower");
-  await page.getByText("完整真实配置 JSON", { exact: true }).click();
-  const editor = page.getByLabel("完整真实配置 JSON", { exact: true });
+  await expect(page.getByLabel("car6 编队角色", { exact: true })).toHaveValue("leader");
+  await expect(page.getByLabel("car3 编队角色", { exact: true })).toHaveValue("follower");
+  await page.getByText("完整实验配置 JSON", { exact: true }).click();
+  const editor = page.getByLabel("完整实验配置 JSON", { exact: true });
   const value = JSON.parse(await editor.inputValue());
   expect(value.vehicles.map((v: { vehicle_id: string }) => v.vehicle_id)).toEqual(["car6", "car3", "car9"]);
   expect(value.vehicles.map((v: { address: string }) => v.address)).toEqual([
@@ -159,9 +181,14 @@ test("车辆编号自动同步 IP 和引用，重复编号阻止应用，提交�
   ]);
   expect(Object.keys(value.leader_target_velocities)).toEqual(["car6"]);
   expect(value.topology).toEqual(configs.bearing_three.topology);
-  await page.getByRole("button", { name: "保存草稿", exact: true }).click();
+  await page.getByRole("button", { name: "保存至 Python 文件", exact: true }).click();
+  await expect(page.getByText("已保存至 configs/bearing_three.py")).toBeVisible();
+  expect(mock.applied).toHaveLength(0);
   await first.fill("car10");
-  await page.getByRole("button", { name: "载入草稿", exact: true }).click();
+  const modules = page.getByLabel("Python 实验配置", { exact: true });
+  await modules.selectOption("switch_subspace_six_line");
+  await expect(modules).toHaveValue("switch_subspace_six_line");
+  await modules.selectOption("bearing_three");
   await expect(first).toHaveValue("car6");
   await expect(apply).toBeEnabled();
   await apply.click();
@@ -176,16 +203,16 @@ print(json.dumps(plain(configure(value['module'], value['config']))))
   expect(restored.vehicles.map((v: { vehicle_id: string }) => v.vehicle_id)).toEqual(["car6", "car3", "car9"]);
   expect(mock.commands).toHaveLength(0);
   await page.getByRole("button", { name: "连接动捕", exact: true }).click();
-  await expect(first).toBeDisabled();
-  await expect(second).toBeDisabled();
-  await expect(page.getByLabel("槽位 1 自定义 IP", { exact: true })).toBeDisabled();
-  await expect(page.getByLabel("槽位 1 底盘 IP", { exact: true })).toBeDisabled();
+  await expect(first).toBeEnabled();
+  await expect(second).toBeEnabled();
+  await expect(page.getByLabel("槽位 1 自定义 IP", { exact: true })).toBeEnabled();
+  await expect(page.getByLabel("槽位 1 底盘 IP", { exact: true })).toHaveJSProperty("readOnly", true);
 });
 
 test("子空间车辆编号替换同步候选边、阶段边和矩阵覆盖", async ({ page }) => {
   const mock = await mockDevice(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   await page.getByLabel("Python 实验配置", { exact: true }).selectOption("switch_subspace_six_line");
   const source = configs.switch_subspace_six_line;
   const ids = source.vehicles.map((_: unknown, i: number) => `robot${i + 1}`);
@@ -193,7 +220,7 @@ test("子空间车辆编号替换同步候选边、阶段边和矩阵覆盖", as
     await page.getByLabel(`槽位 ${i + 1} 自定义 IP`, { exact: true }).check();
     await page.getByLabel(`槽位 ${i + 1} 车辆编号`, { exact: true }).fill(ids[i]);
   }
-  await page.getByRole("button", { name: "校验并应用真实配置", exact: true }).click();
+  await page.getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
   await expect.poll(() => mock.applied.length).toBe(1);
   const submitted = mock.applied[0] as { config: typeof source };
   const mapping = new Map(source.vehicles.map((v: { vehicle_id: string }, i: number) => [v.vehicle_id, ids[i]]));
@@ -212,10 +239,10 @@ print(json.dumps(plain(configure(value['module'], value['config']))))
   expect(mock.commands).toHaveLength(0);
 });
 
-test("自动 IP 随编号变化，自定义模式在保存、载入和应用后保留", async ({ page }) => {
+test("自动 IP 随编号变化，自定义模式在 JSON 往返和应用后保留", async ({ page }) => {
   const mock = await mockDevice(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   const id = page.getByLabel("槽位 1 车辆编号", { exact: true });
   const mode = page.getByLabel("槽位 1 自定义 IP", { exact: true });
   const ip = page.getByLabel("槽位 1 底盘 IP", { exact: true });
@@ -229,16 +256,14 @@ test("自动 IP 随编号变化，自定义模式在保存、载入和应用后�
   await ip.fill("172.16.0.42");
   await id.fill("car10");
   await expect(ip).toHaveValue("172.16.0.42");
-  await page.getByRole("button", { name: "保存草稿", exact: true }).click();
-  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("swarm-lab-real-draft:v1") ?? "{}"));
-  expect(saved.ipModes[0]).toBe("custom");
+  const exported = await exportConfig(page);
   await mode.uncheck();
   await expect(ip).toHaveValue("10.1.1.90");
-  await page.getByRole("button", { name: "载入草稿", exact: true }).click();
+  await page.getByLabel("导入实验配置文件", { exact: true }).setInputFiles(exported);
   await expect(mode).toBeChecked();
   await expect(ip).toHaveValue("172.16.0.42");
-  await page.getByRole("button", { name: "校验并应用真实配置", exact: true }).click();
-  await expect(page.locator(".draft-state")).toContainText("当前配置已生效");
+  await page.getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
+  await expect(page.locator(".draft-state")).toContainText("当前实验配置已生效");
   await id.fill("car11");
   await expect(ip).toHaveValue("172.16.0.42");
   await mode.uncheck();
@@ -249,14 +274,14 @@ test("自动 IP 随编号变化，自定义模式在保存、载入和应用后�
 test("自定义 IP 等于自动地址时仍保留显式选择", async ({ page }) => {
   await mockDevice(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   const mode = page.getByLabel("槽位 1 自定义 IP", { exact: true });
   await mode.check();
-  await page.getByRole("button", { name: "保存草稿", exact: true }).click();
+  const exported = await exportConfig(page);
   await mode.uncheck();
-  await page.getByRole("button", { name: "载入草稿", exact: true }).click();
+  await page.getByLabel("导入实验配置文件", { exact: true }).setInputFiles(exported);
   await expect(mode).toBeChecked();
-  await page.getByRole("button", { name: "校验并应用真实配置", exact: true }).click();
+  await page.getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
   await expect(mode).toBeChecked();
   await page.getByLabel("槽位 1 车辆编号", { exact: true }).fill("car9");
   await expect(page.getByLabel("槽位 1 底盘 IP", { exact: true })).toHaveValue("10.1.1.83");
@@ -265,14 +290,14 @@ test("自定义 IP 等于自动地址时仍保留显式选择", async ({ page })
 test("非标准编号提示切换自定义 IP，通信分组编辑地址同步自定义模式", async ({ page }) => {
   await mockDevice(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   await page.getByLabel("槽位 1 车辆编号", { exact: true }).fill("robot3");
-  const apply = page.getByRole("button", { name: "校验并应用真实配置", exact: true });
+  const apply = page.getByRole("button", { name: "校验并应用实验配置", exact: true });
   await expect(apply).toBeDisabled();
   await expect(page.locator("#real-mapping-help")).toContainText("勾选自定义 IP");
   await page.getByLabel("槽位 1 自定义 IP", { exact: true }).check();
   await expect(apply).toBeEnabled();
-  await page.getByText("动捕与通信", { exact: true }).click();
+  await page.getByText("底盘通信", { exact: true }).click();
   await page.getByLabel("robot3 底盘 IPv4", { exact: true }).fill("10.2.3.4");
   await expect(page.getByLabel("槽位 1 底盘 IP", { exact: true })).toHaveValue("10.2.3.4");
   await page.getByLabel("槽位 2 自定义 IP", { exact: true }).uncheck();
@@ -294,7 +319,7 @@ for (const width of [320, 375, 414, 768]) {
     await mockDevice(page);
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/");
-    await page.getByRole("button", { name: "真实设备", exact: true }).click();
+    await page.getByRole("button", { name: "真实实验", exact: true }).click();
     await page.getByRole("button", { name: "配置面板", exact: true }).click();
     const input = page.getByLabel("槽位 3 车辆编号", { exact: true });
     await input.fill("car9");
@@ -313,7 +338,7 @@ for (const width of [320, 375, 414, 768]) {
     expect(geometry.outline).toBeGreaterThanOrEqual(2);
     await expect(input).toHaveValue("car9");
     await expect(page.getByLabel("槽位 3 底盘 IP", { exact: true })).toHaveValue("10.1.1.89");
-    await expect(page.getByRole("button", { name: "校验并应用真实配置", exact: true })).toBeEnabled();
+    await expect(page.getByRole("button", { name: "校验并应用实验配置", exact: true })).toBeEnabled();
     await input.focus();
     await input.scrollIntoViewIfNeeded();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -353,19 +378,180 @@ for (const width of [320, 375, 414, 768]) {
   });
 }
 
-test("真实模式使用配置目录和实车启停链路，停止后必须重新授权", async ({
+test("动捕连接显示已在线刚体的实测位姿帧率", async ({ page }) => {
+  const mock = await mockDevice(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
+  const mocap = page.getByRole("region", { name: "动捕连接" });
+  const rate = mocap.getByText("动捕帧率", { exact: false });
+  await expect(rate).toHaveCount(0);
+  await mocap.getByRole("button", { name: "连接动捕", exact: true }).click();
+  await expect(rate).toHaveText("动捕帧率 等待数据");
+  const bodies = mock.state.bodies.map((body, index) => ({
+    ...body, online: index !== 2, poseHz: [100, 120, 999][index],
+  }));
+  Object.assign(mock.state, { mocap: { topicPrefix: "/tracking", bodies } });
+  await expect(rate).toHaveText("动捕帧率 100.0–120.0 Hz");
+  bodies[1].online = false;
+  await expect(rate).toHaveText("动捕帧率 100.0 Hz");
+  await mocap.getByRole("button", { name: "断开设备", exact: true }).click();
+  await expect(rate).toHaveCount(0);
+});
+
+test("动捕连接在独立区域选择 ROS 2，监测期间可切换实验", async ({ page }) => {
+  const mock = await mockDevice(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
+  const mocap = page.getByRole("region", { name: "动捕连接" });
+  await mocap.getByLabel("ROS 版本").selectOption("2");
+  await mocap.getByLabel("首选动捕话题前缀").fill("/tracking");
+  await expect(mocap.getByLabel("观测刚体编号")).toHaveCount(0);
+  await mocap.getByRole("button", { name: "连接动捕", exact: true }).click();
+  await expect(mocap.getByRole("status")).toContainText("ROS 2 已连接");
+  expect(mock.commands[0]).toEqual({
+    action: "connect", rosVersion: 2, topicPrefix: "/tracking",
+    discover: true,
+  });
+  const reference = { ...mock.state.bodies[0], id: "reference" };
+  const discovered = {
+    topicPrefix: "/tracking",
+    bodies: [mock.state.bodies[0], reference],
+  };
+  Object.assign(mock.state, { mocap: discovered });
+  const showReference = page.getByRole("checkbox", { name: "显示刚体 reference", exact: true });
+  const referenceOnMap = page.getByRole("button", { name: "地图选择 reference", exact: true });
+  await expect(showReference).toBeChecked();
+  await expect(referenceOnMap).toBeVisible();
+  const referenceDetails = page.getByLabel("reference 详细数据", { exact: true });
+  await expect(referenceDetails).toBeVisible();
+  await expect(referenceDetails.getByText("平面速度", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "折叠刚体 reference 详情", exact: true }).click();
+  await expect(referenceDetails).toBeHidden();
+  await expect(page.getByLabel("car3 详细数据", { exact: true })).toBeVisible();
+  await expect(referenceOnMap).toBeVisible();
+  await page.getByRole("button", { name: "展开刚体 reference 详情", exact: true }).click();
+  await expect(referenceDetails).toBeVisible();
+  await showReference.uncheck();
+  await expect(referenceOnMap).toHaveCount(0);
+  await showReference.check();
+  await expect(referenceOnMap).toBeVisible();
+  await page.getByRole("button", { name: "套用实验车辆", exact: true }).click();
+  await expect(showReference).not.toBeChecked();
+  await expect(referenceOnMap).toHaveCount(0);
+  discovered.bodies.push({ ...reference, id: "late" });
+  await expect(page.getByRole("checkbox", { name: "显示刚体 late", exact: true })).not.toBeChecked();
+  await page.getByRole("button", { name: "显示全部", exact: true }).click();
+  await expect(page.getByRole("button", { name: "地图选择 late", exact: true })).toBeVisible();
+  discovered.bodies.pop();
+  await expect(page.getByRole("checkbox", { name: "显示刚体 late", exact: true })).toHaveCount(0);
+  await page.getByLabel("Python 实验配置", { exact: true }).selectOption("switch_subspace_six_line");
+  await page.getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
+  await expect(mocap.getByRole("status")).toContainText("ROS 2 已连接");
+  expect(mock.commands).toHaveLength(1);
+});
+
+test("实车启动显示阻塞原因，等待反馈期间仍能发送停止", async ({ page }) => {
+  const mock = await mockDevice(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
+  await page.getByRole("button", { name: "连接动捕", exact: true }).click();
+  const reason = "未收到实验车辆反馈：car3";
+  mock.state.controlFeedbackProblem = reason;
+  const start = page.getByRole("button", { name: "启动真实实验", exact: true });
+  await expect(start).toBeDisabled();
+  await expect(start).toHaveAccessibleDescription(reason);
+  await page.getByRole("button", { name: "停止", exact: true }).click();
+  await expect.poll(() => mock.commands.at(-1)?.action).toBe("stop");
+  mock.state.controlFeedbackProblem = "";
+  await expect(start).toBeEnabled();
+});
+
+test("缺少编队车辆时仍可点选并采集在场车辆的初始位置", async ({ page }) => {
+  const mock = await mockDevice(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
+  await page.getByRole("button", { name: "连接动捕", exact: true }).click();
+  mock.state.bodies.filter((body) => body.id !== "car3").forEach((body) => { body.online = false; });
+  mock.state.controlFeedbackProblem = "未收到实验车辆反馈：car6、car7";
+  await expect(page.getByRole("button", { name: "启动真实实验", exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "地图选择 car3", exact: true }).click();
+  await page.getByRole("button", { name: "选择目标", exact: true }).click();
+  const map = page.getByTestId("map-canvas");
+  const bounds = await map.boundingBox();
+  if (!bounds) throw new Error("地图无尺寸");
+  await map.click({ position: { x: bounds.width / 2, y: bounds.height / 2 } });
+  await page.getByRole("button", { name: "执行实车移动", exact: true }).click();
+  await expect.poll(() => mock.commands.at(-1)).toMatchObject({
+    action: "move", targets: [{ vehicleId: "car3" }],
+  });
+  await page.getByRole("button", { name: "停止", exact: true }).click();
+  await page.getByRole("tab", { name: "初始位置", exact: true }).click();
+  await page.getByRole("button", { name: "采集当前动捕位置", exact: true }).click();
+  await page.getByRole("button", { name: "执行实车复位", exact: true }).click();
+  await expect.poll(() => mock.commands.at(-1)).toMatchObject({
+    action: "reset", targets: [{ vehicleId: "car3" }],
+  });
+});
+
+test("从刚体详情登记 M5stack 后可点选移动实验外车辆", async ({ page }) => {
+  const mock = await mockDevice(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
+  await page.getByRole("button", { name: "连接动捕", exact: true }).click();
+  const tracked = { ...mock.state.bodies[0], id: "car2", online: true };
+  Object.assign(mock.state, { mocap: {
+    topicPrefix: "/vrpn_client_node", rigidBodyIds: ["car2"], bodies: [tracked],
+  } });
+  await page.getByRole("button", { name: "地图选择 car2", exact: true }).click();
+  const selectTarget = page.getByRole("button", { name: "选择目标", exact: true });
+  await expect(selectTarget).toBeDisabled();
+  const model = page.getByLabel("car2 智能体型号", { exact: true });
+  await expect(model).toBeVisible();
+  for (const label of ["幻儿", "TELLO"]) {
+    await model.selectOption({ label });
+    await expect(model).toHaveAccessibleDescription("单车控制尚未接入");
+    await expect(page.getByLabel("car2 位置任务底盘 IPv4", { exact: true })).toHaveCount(0);
+    await expect(selectTarget).toBeDisabled();
+  }
+  await model.selectOption({ label: "M5stack" });
+  const address = page.getByLabel("car2 位置任务底盘 IPv4", { exact: true });
+  await expect(address).toHaveValue("10.1.1.82");
+  await expect(selectTarget).toBeEnabled();
+  await expect(page.getByRole("button", { name: "保存型号设置", exact: true })).toHaveCount(0);
+  await address.clear();
+  await expect(address).toHaveAttribute("aria-invalid", "true");
+  await expect(selectTarget).toBeDisabled();
+  await address.fill("10.1.1.82");
+  await expect(selectTarget).toBeEnabled();
+  await selectTarget.click();
+  const map = page.getByTestId("map-canvas");
+  const bounds = await map.boundingBox();
+  if (!bounds) throw new Error("地图无尺寸");
+  await map.click({ position: { x: bounds.width / 2, y: bounds.height / 2 } });
+  await page.getByRole("button", { name: "执行实车移动", exact: true }).click();
+  await expect.poll(() => mock.commands.at(-1)).toMatchObject({
+    action: "move",
+    targets: [{ vehicleId: "car2" }],
+    positioningVehicles: { car2: { model: "m5stack", settings: { address: "10.1.1.82" } } },
+  });
+});
+
+test("真实模式使用配置目录和实车启停链路，停止和解除急停后可手动启动", async ({
   page,
 }) => {
   const mock = await mockDevice(page);
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
+  const settings = page.getByRole("complementary", { name: "实验设置", exact: true });
+  await expect(page.getByRole("banner").getByRole("button", { name: "启动真实实验", exact: true })).toHaveCount(0);
+  await expect(settings.getByRole("tab", { name: "执行", exact: true })).toHaveCount(0);
   await expect(page.getByLabel("Python 实验配置", { exact: true })).toHaveValue(
     "bearing_three",
   );
   await expect(
-    page.getByRole("button", { name: "启动实车实验", exact: true }),
+    page.getByRole("button", { name: "启动真实实验", exact: true }),
   ).toBeDisabled();
   await expect(
     page.getByRole("button", { name: "地图选择 car3", exact: true }),
@@ -374,21 +560,25 @@ test("真实模式使用配置目录和实车启停链路，停止后必须重�
   await expect(
     page.getByRole("button", { name: "地图选择 car3", exact: true }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "授权实车控制", exact: true }).click();
-  await page.getByRole("button", { name: "启动实车实验", exact: true }).click();
-  await expect(page.getByText("实车运行中", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "停止", exact: true }).click();
+  await expect(page.getByRole("button", { name: "授权实车控制", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "启动真实实验", exact: true }).click();
+  await expect(page.getByText("工作台运行中", { exact: true })).toBeVisible();
+  await settings.getByRole("tab", { name: "初始位置", exact: true }).click();
+  await expect(settings.getByRole("button", { name: "急停", exact: true })).toBeVisible();
+  await settings.getByRole("button", { name: "收起配置面板", exact: true }).click();
+  await expect(settings.getByRole("button", { name: "急停", exact: true })).toBeInViewport();
+  await settings.getByRole("button", { name: "停止", exact: true }).click();
+  await page.getByRole("button", { name: "展开配置面板", exact: true }).click();
   await expect(
-    page.getByRole("button", { name: "启动实车实验", exact: true }),
-  ).toBeDisabled();
+    page.getByRole("button", { name: "启动真实实验", exact: true }),
+  ).toBeEnabled();
   await page.getByRole("button", { name: "急停", exact: true }).click();
   await page.getByRole("button", { name: "解除急停", exact: true }).click();
   await expect(
-    page.getByRole("button", { name: "启动实车实验", exact: true }),
-  ).toBeDisabled();
+    page.getByRole("button", { name: "启动真实实验", exact: true }),
+  ).toBeEnabled();
   expect(mock.commands.map((command) => command.action)).toEqual([
     "connect",
-    "arm",
     "start",
     "stop",
     "estop",
@@ -401,21 +591,21 @@ test("真实模式使用配置目录和实车启停链路，停止后必须重�
   });
 });
 
-test("真实配置编辑保留原始拓扑与函数标记，不能使用演示参数替代", async ({
+test("实验配置编辑保留原始拓扑与函数标记，不能使用演示参数替代", async ({
   page,
 }) => {
   const mock = await mockDevice(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   await page
     .getByLabel("Python 实验配置", { exact: true })
     .selectOption("switch_subspace_six_line");
-  await page.getByLabel("真实控制频率", { exact: true }).fill("30");
+  await page.getByLabel("控制频率", { exact: true }).fill("30");
   await expect(
     page.getByRole("button", { name: "连接动捕", exact: true }),
-  ).toBeDisabled();
+  ).toBeEnabled();
   await page
-    .getByRole("button", { name: "校验并应用真实配置", exact: true })
+    .getByRole("button", { name: "校验并应用实验配置", exact: true })
     .click();
   expect(mock.applied).toHaveLength(1);
   const submitted = mock.applied[0] as {
@@ -430,25 +620,25 @@ test("真实配置编辑保留原始拓扑与函数标记，不能使用演示�
   expect(submitted.config.vehicles).toEqual(
     configs.switch_subspace_six_line.vehicles,
   );
-  await page.getByText("完整真实配置 JSON", { exact: true }).click();
+  await page.getByText("完整实验配置 JSON", { exact: true }).click();
   await page
-    .getByLabel("完整真实配置 JSON", { exact: true })
+    .getByLabel("完整实验配置 JSON", { exact: true })
     .fill('{"runtime":null}');
   await expect(
-    page.getByRole("button", { name: "校验并应用真实配置", exact: true }),
+    page.getByRole("button", { name: "校验并应用实验配置", exact: true }),
   ).toBeDisabled();
 });
 
 test("真实算法选择使用对应的反馈增益字段", async ({ page }) => {
   const mock = await mockDevice(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   await page
-    .getByLabel("真实控制算法", { exact: true })
+    .getByLabel("控制算法", { exact: true })
     .selectOption("bearing_projection");
-  await page.getByLabel("真实编队反馈增益", { exact: true }).fill("0.9");
+  await page.getByLabel("编队反馈增益", { exact: true }).fill("0.9");
   await page
-    .getByRole("button", { name: "校验并应用真实配置", exact: true })
+    .getByRole("button", { name: "校验并应用实验配置", exact: true })
     .click();
   const submitted = mock.applied[0] as { config: typeof configs.bearing_three };
   expect(submitted.config.algorithm).toBe("bearing_projection");
@@ -458,10 +648,10 @@ test("真实算法选择使用对应的反馈增益字段", async ({ page }) => 
   );
 });
 
-test("真实初始位置独立保存，复位发送世界系目标而非动画", async ({ page }) => {
+test("初始位置保存到共享方案库，复位发送世界系目标", async ({ page }) => {
   const mock = await mockDevice(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   await page.getByRole("button", { name: "连接动捕", exact: true }).click();
   await page.getByRole("tab", { name: "初始位置", exact: true }).click();
   await expect(
@@ -472,16 +662,13 @@ test("真实初始位置独立保存，复位发送世界系目标而非动画",
     .click();
   await page.getByRole("button", { name: "保存方案", exact: true }).click();
   const saved = await page.evaluate(() =>
-    JSON.parse(localStorage.getItem("swarm-lab-real-presets:v1") ?? "[]"),
+    JSON.parse(localStorage.getItem("swarm-lab-position-presets:v1") ?? "[]"),
   );
   expect(saved).toHaveLength(1);
   expect(saved[0].positions[1].x).toBe(0.4);
   await expect(
     page.getByRole("button", { name: "执行实车复位", exact: true }),
-  ).toBeDisabled();
-  await page.getByRole("tab", { name: "实验配置", exact: true }).click();
-  await page.getByRole("button", { name: "授权实车控制", exact: true }).click();
-  await page.getByRole("tab", { name: "初始位置", exact: true }).click();
+  ).toBeEnabled();
   await page.getByRole("button", { name: "执行实车复位", exact: true }).click();
   expect(mock.commands.at(-1)).toEqual({
     action: "reset",
@@ -501,17 +688,24 @@ for (const width of [320, 375, 414, 768]) {
     await mockDevice(page);
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/");
-    await page.getByRole("button", { name: "真实设备", exact: true }).click();
-    await page.getByRole("button", { name: "配置面板", exact: true }).click();
+    await page.getByRole("button", { name: "真实实验", exact: true }).click();
     await expect(
-      page.getByRole("heading", { name: "真实设备连接", exact: true }),
+      page.getByRole("heading", { name: "动捕连接", exact: true }),
     ).toBeVisible();
     const connect = page.getByRole("button", { name: "连接动捕", exact: true });
     await expect(connect).toBeEnabled();
     await connect.click();
+    await page.getByRole("button", { name: "配置面板", exact: true }).click();
     await expect(
-      page.getByRole("button", { name: "授权实车控制", exact: true }),
+      page.getByRole("button", { name: "启动真实实验", exact: true }),
     ).toBeEnabled();
+    if (width === 320) {
+      const settings = page.getByRole("complementary", { name: "实验设置", exact: true });
+      await settings.getByRole("button", { name: "启动真实实验", exact: true }).click();
+      await settings.getByRole("button", { name: "收起配置面板", exact: true }).click();
+      await expect(settings.getByRole("button", { name: "急停", exact: true })).toBeInViewport();
+      await settings.getByRole("button", { name: "停止", exact: true }).click();
+    }
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
@@ -525,13 +719,13 @@ for (const width of [320, 375, 414, 768]) {
 }
 
 for (const algorithm of ["bearing", "bearing_projection"]) {
-  test(`${algorithm} 角色编辑同步 JSON、保存草稿并通过真实配置校验`, async ({ page }) => {
+  test(`${algorithm} 角色编辑同步 JSON，导入后通过实验配置校验`, async ({ page }) => {
     const mock = await mockDevice(page);
     mock.state.config.algorithm = algorithm;
     await page.goto("/");
-    await page.getByRole("button", { name: "真实设备", exact: true }).click();
-    const leader = page.getByLabel("car3 真实角色", { exact: true });
-    const follower = page.getByLabel("car6 真实角色", { exact: true });
+    await page.getByRole("button", { name: "真实实验", exact: true }).click();
+    const leader = page.getByLabel("car3 编队角色", { exact: true });
+    const follower = page.getByLabel("car6 编队角色", { exact: true });
     await expect(leader).toHaveValue("leader");
     await expect(follower).toHaveValue("follower");
     await follower.selectOption("leader");
@@ -540,8 +734,8 @@ for (const algorithm of ["bearing", "bearing_projection"]) {
     expect(mock.applied).toHaveLength(0);
     expect(mock.commands).toHaveLength(0);
 
-    await page.getByText("完整真实配置 JSON", { exact: true }).click();
-    const editor = page.getByLabel("完整真实配置 JSON", { exact: true });
+    await page.getByText("完整实验配置 JSON", { exact: true }).click();
+    const editor = page.getByLabel("完整实验配置 JSON", { exact: true });
     const draft = JSON.parse(await editor.inputValue());
     expect(draft.topology.leader_mask).toEqual([false, true, false]);
     expect(draft.vehicles.map((v: { role: string }) => v.role)).toEqual([
@@ -556,13 +750,13 @@ for (const algorithm of ["bearing", "bearing_projection"]) {
     draft.vehicles[2].role = "leader";
     draft.leader_target_velocities.car7 = [0, 0, 0];
     await editor.fill(JSON.stringify(draft, null, 2));
-    await expect(page.getByLabel("car7 真实角色", { exact: true })).toHaveValue("leader");
-    await page.getByRole("button", { name: "保存草稿", exact: true }).click();
+    await expect(page.getByLabel("car7 编队角色", { exact: true })).toHaveValue("leader");
+    const exported = await exportConfig(page);
     await leader.selectOption("leader");
-    await page.getByRole("button", { name: "载入草稿", exact: true }).click();
+    await page.getByLabel("导入实验配置文件", { exact: true }).setInputFiles(exported);
     await expect(leader).toHaveValue("follower");
 
-    await page.getByRole("button", { name: "校验并应用真实配置", exact: true }).click();
+    await page.getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
     expect(mock.applied).toHaveLength(1);
     const submitted = mock.applied[0] as { module: string; config: unknown };
     const restored = JSON.parse(execFileSync("python3", ["-c", `
@@ -575,8 +769,8 @@ print(json.dumps(plain(configure(value['module'], value['config']))))
     expect(restored.leader_target_velocities.car6).toEqual([0, 0, 0]);
     expect(mock.commands).toHaveLength(0);
     await page.getByRole("button", { name: "连接动捕", exact: true }).click();
-    await expect(leader).toBeDisabled();
-    await expect(follower).toBeDisabled();
+    await expect(leader).toBeEnabled();
+    await expect(follower).toBeEnabled();
     await page.getByRole("button", { name: "断开设备", exact: true }).click();
     await expect(follower).toBeEnabled();
   });
@@ -586,8 +780,8 @@ test("真实角色读取有效掩码，子空间配置不显示 Bearing 角色�
   const mock = await mockDevice(page);
   mock.state.config.vehicles[0].role = "follower";
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
-  await expect(page.getByLabel("car3 真实角色", { exact: true })).toHaveValue("leader");
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
+  await expect(page.getByLabel("car3 编队角色", { exact: true })).toHaveValue("leader");
   await page.getByLabel("Python 实验配置", { exact: true }).selectOption("switch_subspace_six_line");
   await expect(page.locator(".real-role-field")).toHaveCount(0);
 });
@@ -596,8 +790,8 @@ test("角色掩码无效时禁用下拉框并给出修复说明", async ({ page 
   const mock = await mockDevice(page);
   mock.state.config.topology.leader_mask = [true];
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
-  const select = page.getByLabel("car6 真实角色", { exact: true });
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
+  const select = page.getByLabel("car6 编队角色", { exact: true });
   await expect(select).toBeDisabled();
   await expect(select).toHaveAttribute("aria-invalid", "true");
   await expect(page.locator("#real-role-help")).toContainText("检查 leader_mask 的数量和布尔值");
@@ -617,9 +811,9 @@ for (const width of [320, 375, 414, 768]) {
     await mockDevice(page);
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/");
-    await page.getByRole("button", { name: "真实设备", exact: true }).click();
+    await page.getByRole("button", { name: "真实实验", exact: true }).click();
     await page.getByRole("button", { name: "配置面板", exact: true }).click();
-    const select = page.getByLabel("car6 真实角色", { exact: true });
+    const select = page.getByLabel("car6 编队角色", { exact: true });
     await select.selectOption("leader");
     await select.focus();
     await select.scrollIntoViewIfNeeded();
@@ -642,15 +836,15 @@ for (const width of [320, 375, 414, 768]) {
   });
 }
 
-test("真实接口不可用时不回退为模拟设备或允许启动", async ({ page }) => {
+test("实验服务离线时不显示前端模拟设备且禁止启动", async ({ page }) => {
   await page.route("**/api/**", (route) =>
     route.fulfill({ status: 503, json: { error: "适配服务离线" } }),
   );
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await expect(page.getByRole("button", { name: "真实实验", exact: true })).toBeDisabled();
   await expect(page.getByRole("alert")).toContainText("适配服务离线");
   await expect(
-    page.getByRole("button", { name: "启动实车实验", exact: true }),
+    page.getByRole("button", { name: "启动仿真实验", exact: true }),
   ).toBeDisabled();
   await expect(
     page.getByRole("button", { name: "地图选择 car3", exact: true }),
@@ -660,8 +854,8 @@ test("真实接口不可用时不回退为模拟设备或允许启动", async ({
 test("常用参数默认折叠并继承 Python 配置值", async ({ page }) => {
   const mock = await mockDevice(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
-  await expect(page.getByLabel("真实控制算法", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
+  await expect(page.getByLabel("控制算法", { exact: true })).toBeVisible();
   await expect(page.locator(".real-parameter-group")).toHaveCount(7);
   await expect(page.locator(".real-parameter-group[open]")).toHaveCount(0);
   await page.getByText("实验运行", { exact: true }).click();
@@ -669,10 +863,11 @@ test("常用参数默认折叠并继承 Python 配置值", async ({ page }) => {
     page.getByLabel("实验持续时长 / s", { exact: true }),
   ).toHaveValue("");
   await expect(
-    page.getByLabel("动捕丢失停车（实车模式固定启用）", { exact: true }),
+    page.getByLabel("反馈丢失停车（网页实验固定启用）", { exact: true }),
   ).toBeDisabled();
-  await page.getByText("动捕与通信", { exact: true }).click();
-  await expect(page.getByLabel("动捕话题前缀", { exact: true })).toHaveValue(
+  await page.getByText("底盘通信", { exact: true }).click();
+  await expect(page.getByRole("region", { name: "动捕连接" })
+    .getByLabel("首选动捕话题前缀", { exact: true })).toHaveValue(
     configs.bearing_three.runtime.mocap_prefix,
   );
   await expect(page.getByLabel("car3 底盘 IPv4", { exact: true })).toHaveValue(
@@ -689,7 +884,7 @@ test("常用参数默认折叠并继承 Python 配置值", async ({ page }) => {
 test("折叠参数提交到准确的配置层级并通过真实 Bridge 校验", async ({ page }) => {
   const mock = await mockDevice(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   await page.getByText("实验运行", { exact: true }).click();
   await page.getByLabel("实验持续时长 / s", { exact: true }).fill("45");
   await page.getByText("编队算法参数", { exact: true }).click();
@@ -697,7 +892,7 @@ test("折叠参数提交到准确的配置层级并通过真实 Bridge 校验", 
   await page
     .getByLabel("Bearing 向量模式", { exact: true })
     .selectOption("bearing_based");
-  await page.getByText("动捕与通信", { exact: true }).click();
+  await page.getByText("底盘通信", { exact: true }).click();
   await page.getByLabel("底盘 UDP 端口", { exact: true }).fill("12346");
   await page.getByLabel("car3 底盘 IPv4", { exact: true }).fill("10.1.1.93");
   await page.getByText("底盘控制与 PID", { exact: true }).click();
@@ -712,7 +907,7 @@ test("折叠参数提交到准确的配置层级并通过真实 Bridge 校验", 
   await page.getByLabel("保存实验数据", { exact: true }).uncheck();
   await page.getByLabel("记录频率 / Hz", { exact: true }).fill("8");
   await page
-    .getByRole("button", { name: "校验并应用真实配置", exact: true })
+    .getByRole("button", { name: "校验并应用实验配置", exact: true })
     .click();
   const submitted = mock.applied[0] as {
     module: string;
@@ -752,16 +947,20 @@ print(json.dumps(plain(configure(value['module'],value['config']))))
       { cwd: "..", encoding: "utf8", input: JSON.stringify(submitted) },
     ),
   );
-  expect(restored).toEqual(submitted.config);
+  expect(submitted.config.runtime).not.toHaveProperty("mocap_prefix");
+  expect(restored).toEqual({
+    ...submitted.config,
+    runtime: { ...submitted.config.runtime, mocap_prefix: configs.bearing_three.runtime.mocap_prefix },
+  });
 });
 
 test("PID 字段随底盘切换且不覆盖其他控制器参数", async ({ page }) => {
   const mock = await mockDevice(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   await page.getByText("底盘控制与 PID", { exact: true }).click();
   await page
-    .getByLabel("真实底盘控制器", { exact: true })
+    .getByLabel("底盘控制器", { exact: true })
     .selectOption("mecanum");
   await expect(page.getByLabel("底盘速度 PID Kp", { exact: true })).toHaveValue(
     String(configs.bearing_three.ground_vehicle_control.mecanum_speed_pid.kp),
@@ -771,7 +970,7 @@ test("PID 字段随底盘切换且不覆盖其他控制器参数", async ({ page
   ).toHaveCount(0);
   await page.getByLabel("底盘速度 PID Kp", { exact: true }).fill("1.8");
   await page
-    .getByRole("button", { name: "校验并应用真实配置", exact: true })
+    .getByRole("button", { name: "校验并应用实验配置", exact: true })
     .click();
   const submitted = mock.applied[0] as { config: typeof configs.bearing_three };
   expect(submitted.config.ground_vehicle_control.mecanum_speed_pid.kp).toBe(
@@ -781,21 +980,21 @@ test("PID 字段随底盘切换且不覆盖其他控制器参数", async ({ page
     configs.bearing_three.ground_vehicle_control.projected_speed_pid,
   );
   await page
-    .getByLabel("真实底盘控制器", { exact: true })
+    .getByLabel("底盘控制器", { exact: true })
     .selectOption("differential");
   await expect(page.getByLabel("底盘航向 PID Kp", { exact: true })).toHaveValue(
     String(configs.bearing_three.ground_vehicle_control.heading_pid.kp),
   );
 });
 
-test("JSON 与折叠控件双向同步，连接后锁定编辑", async ({ page }) => {
+test("JSON 与折叠控件双向同步，启动后锁定编辑", async ({ page }) => {
   await mockDevice(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "真实设备", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
   await page.getByText("避障参数", { exact: true }).click();
   await page.getByLabel("排斥增益", { exact: true }).fill("0.002");
-  await page.getByText("完整真实配置 JSON", { exact: true }).click();
-  const editor = page.getByLabel("完整真实配置 JSON", { exact: true });
+  await page.getByText("完整实验配置 JSON", { exact: true }).click();
+  const editor = page.getByLabel("完整实验配置 JSON", { exact: true });
   const value = JSON.parse(await editor.inputValue());
   expect(value.obstacle_avoidance.repulsive_gain).toBe(0.002);
   value.obstacle_avoidance.vehicle_radius_m = 0.04;
@@ -805,10 +1004,12 @@ test("JSON 与折叠控件双向同步，连接后锁定编辑", async ({ page }
   );
   await expect(page.locator(".real-parameter-group[open]")).toHaveCount(1);
   await page
-    .getByRole("button", { name: "校验并应用真实配置", exact: true })
+    .getByRole("button", { name: "校验并应用实验配置", exact: true })
     .click();
   await page.getByRole("button", { name: "连接动捕", exact: true }).click();
-  await expect(page.getByLabel("排斥增益", { exact: true })).toBeDisabled();
+  await expect(page.getByLabel("排斥增益", { exact: true })).toBeEnabled();
+  await expect(editor).toBeEnabled();
+  await page.getByRole("button", { name: "启动真实实验", exact: true }).click();
   await expect(editor).toBeDisabled();
   await page.getByText("数据记录与输出", { exact: true }).click();
   await expect(page.getByLabel("保存实验数据", { exact: true })).toBeDisabled();
@@ -819,7 +1020,7 @@ for (const width of [320, 375, 414, 768]) {
     await mockDevice(page);
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/");
-    await page.getByRole("button", { name: "真实设备", exact: true }).click();
+    await page.getByRole("button", { name: "真实实验", exact: true }).click();
     await page.getByRole("button", { name: "配置面板", exact: true }).click();
     await page.getByText("底盘控制与 PID", { exact: true }).click();
     const kp = page.getByLabel("底盘速度 PID Kp", { exact: true });
@@ -853,3 +1054,30 @@ for (const width of [320, 375, 414, 768]) {
     });
   });
 }
+
+test("录制卡片提交文件名、保存路径和帧率", async ({ page }) => {
+  const mock = await mockDevice(page);
+  Object.assign(mock.state, {
+    recordingOptions: {
+      defaultSampleHz: 20,
+      sampleRates: [5, 10, 20, 30],
+      destinations: [
+        { id: "default", path: "/lab/runs/web_mocap" },
+        { id: "archive-1", path: "/lab/archive" },
+      ],
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
+  const map = page.getByRole("region", { name: "空间视图" });
+  const recording = map.locator(".map-stage + .map-control-strip").getByRole("group", { name: "动捕录制" });
+  await expect(recording).toHaveCount(0);
+  await page.getByRole("button", { name: "连接动捕", exact: true }).click();
+  await expect(recording.getByRole("combobox", { name: "录制帧率", exact: true })).toHaveValue("20");
+  await recording.getByLabel("录制文件名", { exact: true }).fill("外部实验");
+  await recording.getByRole("combobox", { name: "保存路径", exact: true }).selectOption("archive-1");
+  await recording.getByRole("combobox", { name: "录制帧率", exact: true }).selectOption("30");
+  await recording.getByRole("button", { name: "开始动捕录制", exact: true }).click();
+  await expect.poll(() => mock.commands.find((command) => command.action === "start_recording"))
+    .toEqual({ action: "start_recording", fileName: "外部实验", destination: "archive-1", sampleHz: 30 });
+});

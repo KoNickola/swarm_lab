@@ -1,31 +1,48 @@
 import { expect, test } from "@playwright/test";
 
-test("桌面地图、模拟运行、停止及急停锁定", async ({ page }) => {
+test.beforeEach(async ({ request }) => {
+  const { token } = await (await request.get("/api/session")).json();
+  const response = await request.post("/api/configure", {
+    headers: {
+      "X-Swarm-Token": token,
+      "X-Swarm-Client": "console-fixture",
+      "X-Swarm-Mode": "simulation",
+    },
+    data: {
+      module: "bearing_three",
+      config: { runtime: { telemetry: { record_enabled: false, live_plot_enabled: false } } },
+    },
+  });
+  expect(response.ok()).toBe(true);
+});
+
+test("桌面地图、仿真运行、停止及急停锁定", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "实验工作台" })).toBeVisible();
-  await expect(page.getByText("未连接设备", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "仿真实验", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(
     page.getByRole("button", { name: "地图选择 car3", exact: true }),
   ).toBeVisible();
+  await expect(page.getByText("场地 5.0 × 4.0 m", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "3D", exact: true }).click();
   await expect(page.getByText("SPATIAL XYZ")).toBeVisible();
   await page.getByRole("button", { name: "放大地图", exact: true }).click();
   await page.getByRole("button", { name: "重置地图视角", exact: true }).click();
   await page.getByRole("button", { name: "2D", exact: true }).click();
-  await page.getByTestId("start-demo").click();
-  await expect(page.getByText("演示运行中", { exact: true })).toBeVisible();
+  await page.getByTestId("start-experiment").click();
+  await expect(page.getByText("工作台运行中", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "停止", exact: true }).click();
   await expect(page.getByText("待机就绪", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "急停", exact: true }).click();
-  await expect(page.getByTestId("start-demo")).toBeDisabled();
+  await expect(page.getByTestId("start-experiment")).toBeDisabled();
   await page.keyboard.press("Escape");
   await expect(
     page.getByRole("button", { name: "解除急停", exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "解除急停", exact: true }).click();
-  await expect(page.getByTestId("start-demo")).toBeEnabled();
+  await expect(page.getByTestId("start-experiment")).toBeEnabled();
   await page.screenshot({
     path: "test-results/desktop-console.png",
     fullPage: true,
@@ -33,26 +50,7 @@ test("桌面地图、模拟运行、停止及急停锁定", async ({ page }) => 
   expect(errors).toEqual([]);
 });
 
-test("配置保存重载、模板切换与拓扑编辑", async ({ page }) => {
-  await page.goto("/");
-  await page.getByLabel("方案名称", { exact: true }).fill("浏览器保存测试");
-  await page.getByLabel("速度上限", { exact: true }).fill("0.2");
-  await page.getByRole("button", { name: "应用演示配置", exact: true }).click();
-  await page.getByRole("button", { name: "保存草稿", exact: true }).click();
-  await page.reload();
-  await expect(page.getByLabel("方案名称", { exact: true })).toHaveValue(
-    "浏览器保存测试",
-  );
-  await expect(page.getByLabel("速度上限", { exact: true })).toHaveValue("0.2");
-  await page.getByLabel("实验模板", { exact: true }).selectOption("switching");
-  await expect(page.locator(".body-card")).toHaveCount(6);
-  await page.getByRole("button", { name: "子空间与拓扑", exact: true }).click();
-  await page.getByLabel("阶段 2 开始时间", { exact: true }).fill("3");
-  await page.getByRole("button", { name: "应用演示配置", exact: true }).click();
-  await expect(page.getByRole("alert")).toHaveCount(0);
-});
-
-test("点选移动、取消与逐车复位完成", async ({ page }) => {
+test("点选移动、取消与同步复位完成", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "选择目标", exact: true }).click();
   const bounds = await page.getByTestId("map-canvas").boundingBox();
@@ -61,43 +59,24 @@ test("点选移动、取消与逐车复位完成", async ({ page }) => {
     .getByTestId("map-canvas")
     .click({ position: { x: bounds.width / 2, y: bounds.height / 2 } });
   await expect(
-    page.getByRole("button", { name: "执行演示", exact: true }),
+    page.getByRole("button", { name: "执行仿真移动", exact: true }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "执行演示", exact: true }).click();
+  await page.getByRole("button", { name: "执行仿真移动", exact: true }).click();
   await expect(page.getByText("点选移动中", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "停止", exact: true }).click();
   await page.getByRole("tab", { name: "初始位置", exact: true }).click();
   await page
-    .getByRole("button", { name: "采集当前模拟位置", exact: true })
+    .getByRole("button", { name: "采集当前仿真位置", exact: true })
     .click();
   await page
     .getByLabel("初始位置方案名称", { exact: true })
     .fill("复位演示测试");
   await page.getByRole("button", { name: "保存方案", exact: true }).click();
-  await page.getByRole("button", { name: "一键复位演示", exact: true }).click();
+  await page.getByRole("button", { name: "执行仿真复位", exact: true }).click();
   await expect(
-    page.getByText("全部车辆复位演示完成", { exact: true }),
+    page.getByRole("alert").getByText("位置闭环任务完成，已停车", { exact: true }),
   ).toBeVisible({ timeout: 15000 });
   await expect(page.getByText("待机就绪", { exact: true })).toBeVisible();
-});
-
-test("JSON 导入校验、导出与恢复", async ({ page }) => {
-  await page.goto("/");
-  const exported = page.waitForEvent("download");
-  await page.getByRole("button", { name: "导出 JSON", exact: true }).click();
-  expect((await exported).suggestedFilename()).toBe("swarm-lab-ui.json");
-  await page.getByLabel("导入配置文件").setInputFiles({
-    name: "invalid.json",
-    mimeType: "application/json",
-    buffer: Buffer.from('{"version":2}'),
-  });
-  await expect(page.getByRole("alert")).toContainText("导入失败");
-  await expect(page.locator(".body-card")).toHaveCount(3);
-  const raw = await page.evaluate(() =>
-    localStorage.getItem("swarm-lab-ui:v1"),
-  );
-  // Export does not implicitly persist a draft.
-  expect(raw).toBeNull();
 });
 
 test("移动端折叠面板、选择刚体与地图", async ({ page }) => {
@@ -109,8 +88,9 @@ test("移动端折叠面板、选择刚体与地图", async ({ page }) => {
   await page.getByRole("button", { name: "收起刚体列表", exact: true }).click();
   await page.getByRole("button", { name: "配置面板", exact: true }).click();
   await page.getByRole("tab", { name: "初始位置", exact: true }).click();
+  await page.getByRole("button", { name: "采集当前仿真位置", exact: true }).click();
   await expect(
-    page.getByRole("button", { name: "一键复位演示", exact: true }),
+    page.getByRole("button", { name: "执行仿真复位", exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "收起配置面板", exact: true }).click();
   expect(
@@ -124,35 +104,16 @@ test("移动端折叠面板、选择刚体与地图", async ({ page }) => {
   });
 });
 
-test("合法 JSON 导入恢复配置和车辆组", async ({ page }) => {
-  await page.goto("/");
-  await page.getByLabel("实验模板", { exact: true }).selectOption("rectangle");
-  await page.getByLabel("方案名称", { exact: true }).fill("四车配置备份");
-  await page.getByRole("button", { name: "保存草稿", exact: true }).click();
-  const raw = await page.evaluate(() =>
-    localStorage.getItem("swarm-lab-ui:v1"),
-  );
-  if (!raw) throw new Error("配置未保存");
-  await page.getByLabel("实验模板", { exact: true }).selectOption("triangle");
-  await page.getByLabel("导入配置文件").setInputFiles({
-    name: "valid.json",
-    mimeType: "application/json",
-    buffer: Buffer.from(raw),
-  });
-  await expect(page.locator(".body-card")).toHaveCount(4);
-  await expect(page.getByLabel("方案名称", { exact: true })).toHaveValue(
-    "四车配置备份",
-  );
-  await expect(page.getByRole("alert")).toHaveCount(0);
-});
-
 test("无效初始位置保持可编辑并阻止复位", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("tab", { name: "初始位置", exact: true }).click();
+  await page.getByRole("button", { name: "采集当前仿真位置", exact: true }).click();
   const x = page.getByLabel("car3 初始 X", { exact: true });
+  await expect(x).toHaveAttribute("max", "2.5");
+  await expect(page.getByLabel("car3 初始 Y", { exact: true })).toHaveAttribute("max", "2");
   await x.fill("3");
   await expect(x).toHaveValue("3");
-  await page.getByRole("button", { name: "一键复位演示", exact: true }).click();
+  await page.getByRole("button", { name: "执行仿真复位", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("场地");
   await expect(page.getByText("待机就绪", { exact: true })).toBeVisible();
   await x.fill("-0.6");
@@ -165,7 +126,6 @@ test("本地字体与三维渲染可用，无外部接口请求", async ({ page 
     const url = new URL(request.url());
     if (url.protocol.startsWith("http") && url.hostname !== "127.0.0.1")
       external.push(request.url());
-    if (url.pathname.startsWith("/api/")) external.push(request.url());
   });
   await page.goto("/");
   await page.evaluate(() => document.fonts.ready);
@@ -182,4 +142,32 @@ test("本地字体与三维渲染可用，无外部接口请求", async ({ page 
     fullPage: true,
   });
   expect(external).toEqual([]);
+});
+
+test("切换至真实实验时保留已应用的配置和位置方案", async ({ page }) => {
+  await page.goto("/");
+  const module = page.getByLabel("Python 实验配置", { exact: true });
+  await expect(page.getByText("已应用 bearing_three · 3 车", { exact: true })).toBeVisible();
+  await module.selectOption("switch_subspace_six_line");
+  await expect(page.getByText("所选配置待应用。", { exact: true })).toBeVisible();
+  await expect(page.locator(".body-card strong")).toHaveText(["car3", "car6", "car7"]);
+  await page.locator(".config-switch-actions")
+    .getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
+  await expect(page.getByText("已应用 switch_subspace_six_line · 6 车", { exact: true })).toBeVisible();
+  await expect(page.locator(".body-card strong"))
+    .toHaveText(["car1", "car2", "car3", "car5", "car6", "car8"]);
+  await page.getByRole("tab", { name: "初始位置", exact: true }).click();
+  await page.getByRole("button", { name: "采集当前仿真位置", exact: true }).click();
+  await page.getByRole("button", { name: "保存方案", exact: true }).click();
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
+  try {
+    await expect(page.getByRole("button", { name: "连接动捕", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "启动真实实验", exact: true })).toBeDisabled();
+    await expect(page.getByLabel("初始位置方案名称")).toBeVisible();
+    await page.getByRole("tab", { name: "实验配置", exact: true }).click();
+    await expect(module).toHaveValue("switch_subspace_six_line");
+  } finally {
+    await page.getByRole("button", { name: "仿真实验", exact: true }).click();
+  }
+  await expect(page.locator(".body-card")).toHaveCount(6);
 });

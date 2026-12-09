@@ -8,12 +8,13 @@ import {
 } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { inArena, screenToNdc, toFallbackWorld } from "./coordinates";
+import { ARENA_VIEW_MARGIN, DEFAULT_ARENA_LIMITS, inArena, screenToNdc, toFallbackWorld } from "./coordinates";
 import { readSceneTheme, type SceneTheme } from "./sceneTheme";
 import type {
   InitialPosePreset,
   Layers,
   MotionTarget,
+  Point,
   RigidBody,
 } from "./types";
 
@@ -26,7 +27,9 @@ interface Props {
   target: MotionTarget | null;
   preset?: InitialPosePreset;
   pickMode: boolean;
-  arenaLimit?: number;
+  arenaLimits?: Point;
+  /** Replay can frame samples beyond the field without enlarging the field. */
+  fitLimits?: Point;
   staticObstacles?: { x: number; y: number; radius_m: number }[];
   onSelect: (id: string) => void;
   onTarget: (x: number, y: number) => void;
@@ -83,39 +86,52 @@ function ring(
   );
   return line(points, color, dashed, dashed ? 0.45 : 0.9);
 }
-function robot(body: RigidBody, selected: boolean, palette: SceneTheme) {
+const chassis = new THREE.Shape([
+  new THREE.Vector2(-0.115, -0.06), new THREE.Vector2(-0.1, -0.08),
+  new THREE.Vector2(0.085, -0.08), new THREE.Vector2(0.115, -0.052),
+  new THREE.Vector2(0.115, 0.052), new THREE.Vector2(0.085, 0.08),
+  new THREE.Vector2(-0.1, 0.08), new THREE.Vector2(-0.115, 0.06),
+]);
+chassis.closePath();
+
+function robot(body: RigidBody, selected: boolean, palette: SceneTheme, view: Props["view"]) {
   const group = new THREE.Group();
   group.position.set(body.x, body.y, body.z);
   group.rotation.z = body.yaw;
+  const spatial = view === "3d";
+  if (spatial) group.scale.setScalar(0.72);
   const hull = new THREE.Mesh(
-    new THREE.BoxGeometry(0.23, 0.16, 0.075),
+    spatial
+      ? new THREE.ExtrudeGeometry(chassis, { depth: 0.038, bevelEnabled: false })
+      : new THREE.BoxGeometry(0.23, 0.16, 0.075),
     new THREE.MeshStandardMaterial({
       color: body.color,
       roughness: 0.6,
       metalness: 0.25,
     }),
   );
-  hull.position.z = 0.035;
+  hull.position.z = spatial ? 0.026 : 0.035;
   hull.userData.vehicleId = body.id;
   group.add(hull);
   for (const x of [-0.073, 0.073])
     for (const y of [-0.092, 0.092]) {
       const wheel = new THREE.Mesh(
-        new THREE.BoxGeometry(0.055, 0.035, 0.06),
+        spatial ? new THREE.CylinderGeometry(0.035, 0.035, 0.032, 12)
+          : new THREE.BoxGeometry(0.055, 0.035, 0.06),
         new THREE.MeshStandardMaterial({
           color: palette.wheel,
           roughness: 0.9,
         }),
       );
-      wheel.position.set(x, y, 0.02);
+      wheel.position.set(x, y, spatial ? 0.035 : 0.02);
       wheel.userData.vehicleId = body.id;
       group.add(wheel);
     }
   const sensor = new THREE.Mesh(
-    new THREE.BoxGeometry(0.075, 0.07, 0.04),
+    new THREE.BoxGeometry(0.075, 0.07, spatial ? 0.022 : 0.04),
     new THREE.MeshStandardMaterial({ color: palette.sensor, roughness: 0.45 }),
   );
-  sensor.position.set(-0.02, 0, 0.09);
+  sensor.position.set(-0.02, 0, spatial ? 0.075 : 0.09);
   sensor.userData.vehicleId = body.id;
   group.add(sensor);
   const arrowShape = new THREE.Shape();
@@ -133,11 +149,61 @@ function robot(body: RigidBody, selected: boolean, palette: SceneTheme) {
   return group;
 }
 
+function positionLabels(props: Props, labels: Map<string, HTMLButtonElement>,
+  camera: THREE.Camera, element: HTMLElement) {
+  if (!labels.size) return;
+  const { clientWidth: width, clientHeight: height } = element;
+  const point = new THREE.Vector3();
+  const occupied: { left: number; right: number; top: number; bottom: number }[] = [];
+  const positions = props.bodies.flatMap((body) => {
+    const label = labels.get(body.id);
+    if (!label) return [];
+    point.set(body.x, body.y, body.z + (props.view === "3d" ? 0.09 : 0.16)).project(camera);
+    return [{
+      label, width: label.offsetWidth, height: label.offsetHeight,
+      x: ((point.x + 1) * width) / 2, y: ((1 - point.y) * height) / 2,
+      visible: Math.abs(point.x) <= 1 && Math.abs(point.y) <= 1 && Math.abs(point.z) <= 1,
+      priority: body.id === props.selectedId ? 2 : Number(label === document.activeElement),
+    }];
+  }).sort((a, b) => b.priority - a.priority);
+
+  // Stagger nearby labels and reserve space for the selected and focused labels first.
+  for (const position of positions) {
+    const { label, x, y, width: labelWidth, height: labelHeight } = position;
+    const center = Math.max(labelWidth / 2, Math.min(width - labelWidth / 2, x));
+    const left = center - labelWidth / 2;
+    const right = center + labelWidth / 2;
+    const step = labelHeight + 3;
+    const anchor = y - 5;
+    const bottom = position.visible ? [anchor, anchor - step, anchor - 2 * step, y + step, y + 2 * step]
+      .find((candidate) => candidate <= height && candidate >= labelHeight && occupied.every((rect) =>
+        right + 2 <= rect.left || left >= rect.right + 2
+        || candidate + 2 <= rect.top || candidate - labelHeight >= rect.bottom + 2,
+      )) : undefined;
+    label.style.visibility = bottom === undefined ? "hidden" : "visible";
+    if (bottom === undefined) continue;
+    occupied.push({ left, right, top: bottom - labelHeight, bottom });
+    label.style.left = `${center}px`;
+    label.style.top = `${bottom}px`;
+  }
+}
+
+const coordinateAxes = [
+  { name: "X", direction: new THREE.Vector3(1, 0, 0), colour: "axisX", length: 1.05 },
+  { name: "Y", direction: new THREE.Vector3(0, 1, 0), colour: "axisY", length: 1.05 },
+  { name: "Z", direction: new THREE.Vector3(0, 0, 1), colour: "axisZ", length: 0.85 },
+] as const;
+const planarAxes = coordinateAxes.slice(0, 2);
+
 const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
   const palette = useMemo(readSceneTheme, []);
-  const arenaLimit = props.arenaLimit ?? 2;
+  const { x: xLimit, y: yLimit } = props.arenaLimits ?? DEFAULT_ARENA_LIMITS;
+  const fitX = Math.max(xLimit, props.fitLimits?.x ?? xLimit);
+  const fitY = Math.max(yLimit, props.fitLimits?.y ?? yLimit);
   const mount = useRef<HTMLDivElement>(null);
   const labels = useRef(new Map<string, HTMLButtonElement>());
+  const axisLabels = useRef(new Map<string, HTMLSpanElement>());
+  const mapAxes = props.view === "3d" ? coordinateAxes : planarAxes;
   const current = useRef(props);
   current.current = props;
   const controlsApi = useRef<MapHandle>({ fit: () => {}, zoom: () => {} });
@@ -181,8 +247,10 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
     controls.enableRotate = props.view === "3d";
     controls.enableDamping = true;
     controls.dampingFactor = 0.12;
-    controls.minDistance = 1.1 * arenaLimit;
-    controls.maxDistance = 6.5 * arenaLimit;
+    const cameraScale = Math.max(fitX, fitY);
+    const arenaScale = Math.max(xLimit, yLimit);
+    controls.minDistance = 1.1 * cameraScale;
+    controls.maxDistance = 6.5 * cameraScale;
     controls.minZoom = 0.6;
     controls.maxZoom = 5;
     controls.screenSpacePanning = props.view === "2d";
@@ -196,13 +264,13 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
     const fit = () => {
       controls.target.set(0, 0, 0);
       if (props.view === "2d") {
-        camera.position.set(0, 0, 4 * arenaLimit);
+        camera.position.set(0, 0, 4 * cameraScale);
         (camera as THREE.OrthographicCamera).zoom = 1;
       } else
         camera.position.set(
-          2.25 * arenaLimit,
-          -2.7 * arenaLimit,
-          2.6 * arenaLimit,
+          2.25 * cameraScale,
+          -2.7 * cameraScale,
+          2.6 * cameraScale,
         );
       camera.lookAt(0, 0, 0);
       camera.updateProjectionMatrix();
@@ -218,7 +286,7 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
             .clone()
             .sub(controls.target)
             .multiplyScalar(1 / factor)
-            .clampLength(1.1 * arenaLimit, 6.5 * arenaLimit);
+            .clampLength(1.1 * cameraScale, 6.5 * cameraScale);
           camera.position.copy(controls.target).add(offset);
         }
         camera.updateProjectionMatrix();
@@ -231,7 +299,7 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
     light.position.set(-3, -2, 6);
     scene.add(light);
     const floor = new THREE.Mesh(
-      new THREE.PlaneGeometry(arenaLimit * 2, arenaLimit * 2),
+      new THREE.PlaneGeometry(xLimit * 2, yLimit * 2),
       new THREE.MeshBasicMaterial({
         color: palette.floor,
         side: THREE.DoubleSide,
@@ -240,7 +308,7 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
     floor.position.z = -0.015;
     scene.add(floor);
     const grid = new THREE.GridHelper(
-      arenaLimit * 6,
+      arenaScale * 6,
       48,
       palette.gridMajor,
       palette.grid,
@@ -257,38 +325,34 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
     scene.add(
       line(
         [
-          new THREE.Vector3(-arenaLimit, -arenaLimit, 0),
-          new THREE.Vector3(arenaLimit, -arenaLimit, 0),
-          new THREE.Vector3(arenaLimit, arenaLimit, 0),
-          new THREE.Vector3(-arenaLimit, arenaLimit, 0),
-          new THREE.Vector3(-arenaLimit, -arenaLimit, 0),
+          new THREE.Vector3(-xLimit, -yLimit, 0),
+          new THREE.Vector3(xLimit, -yLimit, 0),
+          new THREE.Vector3(xLimit, yLimit, 0),
+          new THREE.Vector3(-xLimit, yLimit, 0),
+          new THREE.Vector3(-xLimit, -yLimit, 0),
         ],
         palette.boundary,
         true,
       ),
     );
-    scene.add(
-      line(
-        [
-          new THREE.Vector3(-arenaLimit * 1.175, 0, 0.005),
-          new THREE.Vector3(arenaLimit * 1.175, 0, 0.005),
-        ],
-        palette.axisX,
-        false,
-        0.5,
-      ),
-    );
-    scene.add(
-      line(
-        [
-          new THREE.Vector3(0, -arenaLimit * 1.175, 0.005),
-          new THREE.Vector3(0, arenaLimit * 1.175, 0.005),
-        ],
-        palette.axisY,
-        false,
-        0.5,
-      ),
-    );
+    const axes = new THREE.Group();
+    const axisTips = mapAxes.map(({ name, direction, colour, length }) => {
+      const origin = new THREE.Vector3(0, 0, 0.008);
+      const axisLimit = name === "X" ? xLimit : name === "Y" ? yLimit : arenaScale;
+      const tip = origin.clone().addScaledVector(direction, axisLimit * length);
+      const shaftStart = name === "Z" ? origin : origin.clone().addScaledVector(direction, -axisLimit * length);
+      const headLength = arenaScale * 0.07;
+      axes.add(line([shaftStart, tip.clone().addScaledVector(direction, -headLength / 2)], palette[colour]));
+      const head = new THREE.Mesh(
+        new THREE.ConeGeometry(arenaScale * 0.022, headLength, 10),
+        new THREE.MeshBasicMaterial({ color: palette[colour] }),
+      );
+      head.position.copy(tip).addScaledVector(direction, -headLength / 2);
+      head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
+      axes.add(head);
+      return { name, tip };
+    });
+    scene.add(axes);
     const dynamic = new THREE.Group();
     scene.add(dynamic);
     const resize = () => {
@@ -298,7 +362,7 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
       renderer.setSize(width, height);
       const aspect = width / height;
       if (camera instanceof THREE.OrthographicCamera) {
-        const half = (arenaLimit * 1.25) / Math.min(aspect, 1);
+        const half = Math.max(fitY, fitX / aspect) * ARENA_VIEW_MARGIN;
         camera.left = -half * aspect;
         camera.right = half * aspect;
         camera.top = half;
@@ -341,7 +405,7 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
         new THREE.Plane(new THREE.Vector3(0, 0, 1), 0),
         new THREE.Vector3(),
       );
-      if (hit && inArena(hit, arenaLimit))
+      if (hit && inArena(hit, { x: xLimit, y: yLimit }))
         current.current.onTarget(
           Number(hit.x.toFixed(2)),
           Number(hit.y.toFixed(2)),
@@ -354,6 +418,7 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
     const draw = () => {
       const p = current.current;
       if (last !== p) {
+        axes.visible = p.layers.axes;
         disposeGroup(dynamic);
         if (p.layers.topology)
           for (const [a, b] of p.edges) {
@@ -429,7 +494,7 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
                 0.55,
               ),
             );
-          dynamic.add(robot(body, body.id === p.selectedId, palette));
+          dynamic.add(robot(body, body.id === p.selectedId, palette, p.view));
         }
         if (p.preset)
           for (const position of p.preset.positions)
@@ -479,14 +544,19 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
       }
       controls.update();
       renderer.render(scene, camera);
-      for (const body of p.bodies) {
-        const label = labels.current.get(body.id);
-        if (!label) continue;
-        const point = new THREE.Vector3(body.x, body.y, 0.22).project(camera);
-        label.style.left = `${((point.x + 1) * element.clientWidth) / 2}px`;
-        label.style.top = `${((-point.y + 1) * element.clientHeight) / 2}px`;
-        label.style.visibility =
-          Math.abs(point.x) > 1 || Math.abs(point.y) > 1 ? "hidden" : "visible";
+      positionLabels(p, labels.current, camera, element);
+      if (p.layers.axes) {
+        const width = element.clientWidth;
+        const height = element.clientHeight;
+        for (const { name, tip } of axisTips) {
+          const label = axisLabels.current.get(name);
+          if (!label) continue;
+          const point = tip.clone().project(camera);
+          label.style.visibility = [point.x, point.y, point.z].every((value) => Math.abs(value) <= 1)
+            ? "visible" : "hidden";
+          label.style.left = `${(point.x + 1) * width / 2}px`;
+          label.style.top = `${(1 - point.y) * height / 2}px`;
+        }
       }
       frame = requestAnimationFrame(draw);
     };
@@ -502,7 +572,11 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
       renderer.forceContextLoss();
       renderer.domElement.remove();
     };
-  }, [props.view, palette, arenaLimit]);
+  }, [props.view, palette, xLimit, yLimit, fitX, fitY, mapAxes]);
+
+  const viewX = fitX * ARENA_VIEW_MARGIN;
+  const viewY = fitY * ARENA_VIEW_MARGIN;
+  const axisScale = Math.max(xLimit, yLimit);
 
   return (
     <div
@@ -510,23 +584,33 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
       data-testid="map-canvas"
     >
       <div ref={mount} className="three-mount" />
+      {!fallback && props.layers.axes && (
+        <div className="map-axis-labels" role="group" aria-label="地图坐标轴">
+          {mapAxes.map(({ name }) => (
+            <span key={name} className={`map-axis-label map-axis-label-${name.toLowerCase()}`}
+              ref={(node) => {
+                if (node) axisLabels.current.set(name, node);
+                else axisLabels.current.delete(name);
+              }}>{name}</span>
+          ))}
+        </div>
+      )}
       {fallback ? (
         <>
           <span className="webgl-note">WebGL 不可用 · 二维兼容视图</span>
           <svg
             className="fallback-map"
             aria-label="场地二维兼容地图"
-            viewBox={`${-arenaLimit * 1.25} ${-arenaLimit * 1.25} ${arenaLimit * 2.5} ${arenaLimit * 2.5}`}
-            preserveAspectRatio="none"
+            viewBox={`${-viewX} ${-viewY} ${viewX * 2} ${viewY * 2}`}
             onClick={(event) => {
               if (!props.pickMode) return;
               const point = toFallbackWorld(
                 event.clientX,
                 event.clientY,
                 event.currentTarget.getBoundingClientRect(),
-                arenaLimit,
+                { x: fitX, y: fitY },
               );
-              if (inArena(point, arenaLimit))
+              if (inArena(point, { x: xLimit, y: yLimit }))
                 props.onTarget(
                   Number(point.x.toFixed(2)),
                   Number(point.y.toFixed(2)),
@@ -549,22 +633,36 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
               </pattern>
             </defs>
             <rect
-              x={-arenaLimit * 1.25}
-              y={-arenaLimit * 1.25}
-              width={arenaLimit * 2.5}
-              height={arenaLimit * 2.5}
+              x={-viewX}
+              y={-viewY}
+              width={viewX * 2}
+              height={viewY * 2}
               fill="url(#grid)"
             />
             <rect
-              x={-arenaLimit}
-              y={-arenaLimit}
-              width={arenaLimit * 2}
-              height={arenaLimit * 2}
+              x={-xLimit}
+              y={-yLimit}
+              width={xLimit * 2}
+              height={yLimit * 2}
               fill="none"
               stroke="var(--color-map-boundary)"
               strokeWidth=".012"
               strokeDasharray=".04 .04"
             />
+            {props.layers.axes && (
+              <g role="group" aria-label="地图坐标轴" fontSize={axisScale * 0.055} strokeWidth=".018">
+                <g stroke="var(--color-map-axis-x)" fill="var(--color-map-axis-x)">
+                  <line x1={-xLimit * 1.05} x2={xLimit * 1.05} />
+                  <path d={`M ${xLimit} ${-xLimit * 0.025} L ${xLimit * 1.05} 0 L ${xLimit} ${xLimit * 0.025}`} fill="none" />
+                  <text x={xLimit * 1.08} y={-xLimit * 0.02} stroke="none">X</text>
+                </g>
+                <g stroke="var(--color-map-axis-y)" fill="var(--color-map-axis-y)">
+                  <line y1={yLimit * 1.05} y2={-yLimit * 1.05} />
+                  <path d={`M ${-yLimit * 0.025} ${-yLimit} L 0 ${-yLimit * 1.05} L ${yLimit * 0.025} ${-yLimit}`} fill="none" />
+                  <text x={yLimit * 0.025} y={-yLimit * 1.08} stroke="none">Y</text>
+                </g>
+              </g>
+            )}
             {props.layers.topology &&
               props.edges.map(([a, b]) => {
                 const first = props.bodies.find((v) => v.id === a)!,
@@ -700,7 +798,8 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
                     y={-body.y - 0.26}
                     fill={body.color}
                     textAnchor="middle"
-                    fontSize=".11"
+                    fontSize=".08"
+                    opacity={body.id === props.selectedId ? ".95" : ".72"}
                   >
                     {body.id}
                   </text>
@@ -722,10 +821,11 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
             style={{ "--body-color": body.color } as React.CSSProperties}
             onClick={() => props.onSelect(body.id)}
             aria-label={`地图选择 ${body.id}`}
+            title={body.id}
           >
             <i />
-            {body.id}
-            <span>
+            <span className="body-map-label-name">{body.id}</span>
+            <span className="body-map-label-role">
               {body.role === "leader" ? "L" : body.role === "peer" ? "P" : "F"}
             </span>
           </button>
