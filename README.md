@@ -62,7 +62,7 @@ cd ..
 随后在项目根目录启动服务：
 
 ```bash
-bash start_web.sh --config bearing_three
+bash start_web.sh
 ```
 
 在浏览器打开 [http://localhost:5173](http://localhost:5173)，默认进入**仿真实验**模式：
