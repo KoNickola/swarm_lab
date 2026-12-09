@@ -9,7 +9,7 @@
 [![Web Console](https://img.shields.io/badge/Web%20Console-React%20%2B%20Three.js-61DAFB?logo=react&logoColor=black)](web/README.md)
 [![Algorithms](https://img.shields.io/badge/Formation-Bearing%20%7C%20Subspace-0F766E)](docs/control_reference.md)
 
-[快速开始](#-快速开始) · [网页实验台](#-从网页运行实验) · [命令行运行](#-从-python-运行实验) · [配置系统](#-自定义与修改实验配置) · [数据分析与绘图](#-数据录制回放与离线分析) · [项目结构](#-项目结构)
+[快速开始](#-快速开始) · [网页实验台](#-从网页运行实验) · [命令行运行](#-从-python-运行实验) · [配置系统](#-自定义与修改实验配置) · [数据分析与绘图](#-数据录制回放与离线分析) · [项目结构](#-项目结构) · [扩展开发](#扩展开发)
 
 </div>
 
@@ -217,6 +217,28 @@ python3 tools/plot_speed_tracking.py "$RUN_DIR"
 | [tools/](tools/) · [tools/scientific_plots/](tools/scientific_plots/) | 实验离线后处理与通用科研绘图工具 |
 | [docs/](docs/) | 控制参考、Web Bridge 接入与数据分析文档 |
 | [tests/](tests/) | Python 单元测试 |
+
+---
+
+## 扩展开发
+
+下面四个方向分别对应平台执行、编队、网页展示和定位输入。当前内置执行链路以地面车和 ROS 动捕为主，无人机、机器狗、额外传感器视图及 GPS/UWB 均需按所用设备接入。
+
+### 1. 智能体类型与单体控制器
+
+同类地面车可在实验配置中增加 `VehicleConfig`，并更新拓扑与任务中的车辆引用。接入无人机或机器狗时，先确定目标速度、机体坐标系和设备指令的约定，再实现单体控制器和通信适配。通过 `VehicleActuator.execute(command, state, dt)` 接收编队速度目标，通过 `stop()` 接入平台的停止逻辑。在实验装配中按 `VehicleConfig.platform` 选择执行器。若要支持网页运行或仿真，还需接入 Bridge 并提供对应的仿真模型。三维平台需核对 `spatial_xyz` 下的状态维度和控制指令是否满足设备要求。见[执行器接口](swarm/application/interfaces.py)、[现有地面车执行器](swarm/infrastructure/ground_vehicle.py)和[实验装配](swarm/application/bootstrap.py)。
+
+### 2. 编队层算法
+
+在 `swarm/algorithms/` 中实现 `SwarmPlanner.step(snapshot, dt)` 和 `reset()`，将状态快照转换为按智能体编号组织的 `PlannerResult`。在 `_PLANNER_BUILDERS` 中注册构造函数，并通过实验配置的 `algorithm` 选择实现。算法专属参数按需加入配置模型；如需在网页编辑参数或预览构型，再扩展 Bridge 的配置转换和前端界面。见[编队算法工厂](swarm/application/planner_factory.py)和[新增编队算法](docs/control_reference.md#新增编队算法)。
+
+### 3. Web 感知数据可视化
+
+接入机载摄像头、激光雷达或毫米波雷达时，在 Bridge 增加独立的感知数据入口，在前端增加图像面板或地图图层。为数据标注智能体编号、时间戳和传感器坐标系；在地图叠加点云或雷达目标前，先转换到地图使用的坐标系。为图像和点云单独设置传输频率与数据量，避免阻塞控制状态更新。见 [Bridge 服务](swarm/web_bridge/server.py)和[网页地图组件](web/src/MapView.tsx)。
+
+### 4. 定位数据源
+
+为 GPS、UWB 或融合定位实现 `StateSource`，把定位结果转换为每个智能体的 `VehicleState`，并通过 `get_snapshot()` 提供 `MocapSnapshot`。GPS 经纬度需转换为以米计的局部世界坐标，UWB 位置需对齐基站坐标与实验坐标。统一时间戳并检查数据是否过期。若定位源只提供位置，需补充控制所需的速度或航向，再按实际可用数据设置状态就绪标志。在命令行装配或网页运行时接入新的状态源。见[状态源接口](swarm/application/interfaces.py)、[状态模型](swarm/domain/models.py)和[网页运行时](swarm/web_bridge/runtime.py)。
 
 ---
 
