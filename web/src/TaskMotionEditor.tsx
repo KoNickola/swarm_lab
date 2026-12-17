@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import type { RealConfig } from "./deviceSession";
 import TimeFunctionEditor from "./TimeFunctionEditor";
+import NumericInput from "./NumericInput";
 import {
   changeTask, groupedTaskModes, insertTask, moveTask, newTaskNode, removeTask,
   taskAt, taskLabels, taskMotionErrors, taskRows, translationTaskModes,
@@ -50,11 +51,11 @@ export default function TaskMotionEditor({ config, locked, onEdit }: Props) {
     nullable = false, positive = false) => (
     <label className="field real-parameter-field" key={label}>
       <span>{label}</span>
-      <input type="number" aria-label={label} disabled={locked} step="any"
+      <NumericInput aria-label={label} disabled={locked} step="any"
         min={positive ? 0 : undefined}
         aria-invalid={positive && value !== null && (!Number.isFinite(value) || (value ?? 0) <= 0) || undefined}
-        value={typeof value === "number" ? value : ""} placeholder={nullable ? "留空表示不限" : undefined}
-        onChange={(event) => update(nullable && event.target.value === "" ? null : Number(event.target.value))} />
+        value={value} nullable={nullable} placeholder={nullable ? "留空表示不限" : undefined}
+        onValueChange={update} />
     </label>
   );
   const text = (label: string, value: string, update: (value: string) => void) => (

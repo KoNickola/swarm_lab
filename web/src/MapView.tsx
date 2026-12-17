@@ -2,6 +2,7 @@ import {
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -20,6 +21,7 @@ import type {
 
 interface Props {
   bodies: RigidBody[];
+  pointMasses?: boolean;
   selectedId: string;
   view: "2d" | "3d";
   layers: Layers;
@@ -28,11 +30,16 @@ interface Props {
   preset?: InitialPosePreset;
   pickMode: boolean;
   arenaLimits?: Point;
+  /** The initial view scale is independent of physical field visibility. */
+  showArena: boolean;
+  positionLimits?: number | Point;
   /** Replay can frame samples beyond the field without enlarging the field. */
   fitLimits?: Point;
   staticObstacles?: { x: number; y: number; radius_m: number }[];
   onSelect: (id: string) => void;
   onTarget: (x: number, y: number) => void;
+  dragContext?: string;
+  onDragBody?: (id: string, point: Point) => Promise<boolean>;
 }
 export interface MapHandle {
   fit: () => void;
@@ -86,6 +93,26 @@ function ring(
   );
   return line(points, color, dashed, dashed ? 0.45 : 0.9);
 }
+// Marker dimensions are visual only, independent of the collision radius.
+const pointRadius = 0.095;
+const selectionRadius = 0.15;
+
+function pointMass(body: RigidBody, selected: boolean, view: Props["view"]) {
+  const group = new THREE.Group();
+  group.position.set(body.x, body.y, body.z);
+  const spatial = view === "3d";
+  const marker = spatial
+    ? new THREE.Mesh(new THREE.SphereGeometry(pointRadius, 32, 20),
+        new THREE.MeshStandardMaterial({ color: body.color, roughness: 0.55 }))
+    : new THREE.Mesh(new THREE.CircleGeometry(pointRadius, 48),
+        new THREE.MeshBasicMaterial({ color: body.color }));
+  marker.position.z = spatial ? pointRadius : 0.04;
+  marker.userData.vehicleId = body.id;
+  group.add(marker);
+  if (selected) group.add(ring(0, 0, selectionRadius, body.color));
+  return group;
+}
+
 const chassis = new THREE.Shape([
   new THREE.Vector2(-0.115, -0.06), new THREE.Vector2(-0.1, -0.08),
   new THREE.Vector2(0.085, -0.08), new THREE.Vector2(0.115, -0.052),
@@ -154,13 +181,24 @@ function positionLabels(props: Props, labels: Map<string, HTMLButtonElement>,
   if (!labels.size) return;
   const { clientWidth: width, clientHeight: height } = element;
   const point = new THREE.Vector3();
+  const screenUp = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
   const occupied: { left: number; right: number; top: number; bottom: number }[] = [];
   const positions = props.bodies.flatMap((body) => {
     const label = labels.get(body.id);
     if (!label) return [];
-    point.set(body.x, body.y, body.z + (props.view === "3d" ? 0.09 : 0.16)).project(camera);
+    const spatial = props.view === "3d";
+    const offset = props.pointMasses ? (spatial ? pointRadius : 0.04) : (spatial ? 0.09 : 0.16);
+    point.set(body.x, body.y, body.z + offset).project(camera);
+    // Project the marker radius to keep labels clear at any zoom level.
+    let clearance = 0;
+    if (props.pointMasses) {
+      const radius = body.id === props.selectedId ? selectionRadius : pointRadius;
+      const edge = new THREE.Vector3(body.x, body.y, body.z + offset)
+        .addScaledVector(screenUp, radius).project(camera);
+      clearance = Math.abs(edge.y - point.y) * height / 2;
+    }
     return [{
-      label, width: label.offsetWidth, height: label.offsetHeight,
+      label, clearance, width: label.offsetWidth, height: label.offsetHeight,
       x: ((point.x + 1) * width) / 2, y: ((1 - point.y) * height) / 2,
       visible: Math.abs(point.x) <= 1 && Math.abs(point.y) <= 1 && Math.abs(point.z) <= 1,
       priority: body.id === props.selectedId ? 2 : Number(label === document.activeElement),
@@ -174,8 +212,9 @@ function positionLabels(props: Props, labels: Map<string, HTMLButtonElement>,
     const left = center - labelWidth / 2;
     const right = center + labelWidth / 2;
     const step = labelHeight + 3;
-    const anchor = y - 5;
-    const bottom = position.visible ? [anchor, anchor - step, anchor - 2 * step, y + step, y + 2 * step]
+    const anchor = y - 5 - position.clearance;
+    const below = y + position.clearance;
+    const bottom = position.visible ? [anchor, anchor - step, anchor - 2 * step, below + step, below + 2 * step]
       .find((candidate) => candidate <= height && candidate >= labelHeight && occupied.every((rect) =>
         right + 2 <= rect.left || left >= rect.right + 2
         || candidate + 2 <= rect.top || candidate - labelHeight >= rect.bottom + 2,
@@ -206,6 +245,102 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
   const mapAxes = props.view === "3d" ? coordinateAxes : planarAxes;
   const current = useRef(props);
   current.current = props;
+  const drag = useRef<{
+    element: Element; id: string; pointer: number; startX: number; startY: number; offset: Point; moved: boolean;
+    send: NonNullable<Props["onDragBody"]>;
+  } | null>(null);
+  const pendingDrag = useRef<{ gesture: NonNullable<typeof drag.current>; point: Point } | null>(null);
+  const sendingDrag = useRef(false);
+
+  const releaseDrag = () => {
+    const active = drag.current;
+    drag.current = null;
+    if (active?.element.hasPointerCapture(active.pointer)) {
+      active.element.releasePointerCapture(active.pointer);
+    }
+  };
+
+  const cancelDrag = () => {
+    pendingDrag.current = null;
+    releaseDrag();
+  };
+
+  // Cancel the current gesture independently of the persistent leader-following setting.
+  const dragEnabled = Boolean(props.onDragBody);
+  useLayoutEffect(() => {
+    if (!dragEnabled) return;
+    const onVisibility = () => {
+      if (document.hidden) cancelDrag();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") cancelDrag();
+    };
+    window.addEventListener("blur", cancelDrag);
+    window.addEventListener("pagehide", cancelDrag);
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("blur", cancelDrag);
+      window.removeEventListener("pagehide", cancelDrag);
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("visibilitychange", onVisibility);
+      cancelDrag();
+    };
+  }, [dragEnabled, props.dragContext, props.view]);
+
+  const cancelPointer = (event: PointerEvent) => {
+    if (drag.current?.pointer === event.pointerId) cancelDrag();
+  };
+
+  const discardFailedDrag = (gesture: NonNullable<typeof drag.current>) => {
+    // A late failure must not release a newer gesture.
+    if (drag.current === gesture) cancelDrag();
+    else if (pendingDrag.current?.gesture === gesture) pendingDrag.current = null;
+  };
+
+  const beginDrag = (event: PointerEvent, id: string, point: Point, element: Element) => {
+    const p = current.current;
+    const body = p.bodies.find((item) => item.id === id);
+    if (!p.onDragBody || p.pickMode || !body || drag.current || event.button !== 0
+        || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false;
+    drag.current = {
+      element, id, pointer: event.pointerId, startX: event.clientX, startY: event.clientY, moved: false,
+      offset: { x: body.x - point.x, y: body.y - point.y }, send: p.onDragBody,
+    };
+    p.onSelect(id);
+    element.setPointerCapture(event.pointerId);
+    return true;
+  };
+
+  const moveDrag = async (event: PointerEvent, point: Point) => {
+    const active = drag.current;
+    if (!active || active.pointer !== event.pointerId || !current.current.onDragBody) return;
+    if (!active.moved && Math.hypot(event.clientX - active.startX, event.clientY - active.startY) < 3) return;
+    active.moved = true;
+    pendingDrag.current = { gesture: active, point: {
+      x: point.x + active.offset.x,
+      y: point.y + active.offset.y,
+    } };
+    if (sendingDrag.current) return;
+    sendingDrag.current = true;
+    try {
+      // Send the latest pointer sample after each response to avoid queuing old positions.
+      while (pendingDrag.current) {
+        const next = pendingDrag.current;
+        pendingDrag.current = null;
+        const { gesture, point } = next;
+        if (!await gesture.send(gesture.id, point)) discardFailedDrag(gesture);
+      }
+    } finally {
+      sendingDrag.current = false;
+    }
+  };
+
+  const endDrag = (event: PointerEvent) => {
+    if (drag.current?.pointer !== event.pointerId) return false;
+    releaseDrag();
+    return true;
+  };
   const controlsApi = useRef<MapHandle>({ fit: () => {}, zoom: () => {} });
   const [fallback, setFallback] = useState(false);
   useImperativeHandle(
@@ -298,15 +433,30 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
     const light = new THREE.DirectionalLight(palette.sky, 2.2);
     light.position.set(-3, -2, 6);
     scene.add(light);
-    const floor = new THREE.Mesh(
-      new THREE.PlaneGeometry(xLimit * 2, yLimit * 2),
-      new THREE.MeshBasicMaterial({
-        color: palette.floor,
-        side: THREE.DoubleSide,
-      }),
-    );
-    floor.position.z = -0.015;
-    scene.add(floor);
+    if (props.showArena) {
+      const floor = new THREE.Mesh(
+        new THREE.PlaneGeometry(xLimit * 2, yLimit * 2),
+        new THREE.MeshBasicMaterial({
+          color: palette.floor,
+          side: THREE.DoubleSide,
+        }),
+      );
+      floor.position.z = -0.015;
+      scene.add(floor);
+      scene.add(
+        line(
+          [
+            new THREE.Vector3(-xLimit, -yLimit, 0),
+            new THREE.Vector3(xLimit, -yLimit, 0),
+            new THREE.Vector3(xLimit, yLimit, 0),
+            new THREE.Vector3(-xLimit, yLimit, 0),
+            new THREE.Vector3(-xLimit, -yLimit, 0),
+          ],
+          palette.boundary,
+          true,
+        ),
+      );
+    }
     const grid = new THREE.GridHelper(
       arenaScale * 6,
       48,
@@ -322,19 +472,6 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
     grid.rotation.x = Math.PI / 2;
     grid.position.z = -0.005;
     scene.add(grid);
-    scene.add(
-      line(
-        [
-          new THREE.Vector3(-xLimit, -yLimit, 0),
-          new THREE.Vector3(xLimit, -yLimit, 0),
-          new THREE.Vector3(xLimit, yLimit, 0),
-          new THREE.Vector3(-xLimit, yLimit, 0),
-          new THREE.Vector3(-xLimit, -yLimit, 0),
-        ],
-        palette.boundary,
-        true,
-      ),
-    );
     const axes = new THREE.Group();
     const axisTips = mapAxes.map(({ name, direction, colour, length }) => {
       const origin = new THREE.Vector3(0, 0, 0.008);
@@ -374,11 +511,32 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
     observer.observe(element);
     resize();
     const ray = new THREE.Raycaster();
+    const floorPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+    const canvas = renderer.domElement;
+    const setPointerRay = (event: PointerEvent) => {
+      const ndc = screenToNdc(event.clientX, event.clientY, canvas.getBoundingClientRect());
+      ray.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), camera);
+    };
+    const pickBody = () => ray.intersectObjects(dynamic.children, true)
+      .find((hit) => hit.object.userData.vehicleId)?.object.userData.vehicleId;
     let down = { x: 0, y: 0 };
     const onDown = (event: PointerEvent) => {
       down = { x: event.clientX, y: event.clientY };
+      if (!current.current.onDragBody || current.current.pickMode) return;
+      setPointerRay(event);
+      const id = pickBody();
+      const point = ray.ray.intersectPlane(floorPlane, new THREE.Vector3());
+      if (id && point && beginDrag(event, id, point, canvas)) event.stopImmediatePropagation();
+    };
+    const onMove = (event: PointerEvent) => {
+      if (drag.current?.pointer !== event.pointerId) return;
+      setPointerRay(event);
+      const point = ray.ray.intersectPlane(floorPlane, new THREE.Vector3());
+      if (point) void moveDrag(event, point);
     };
     const onUp = (event: PointerEvent) => {
+      onMove(event);
+      if (endDrag(event)) return;
       if (
         event.button !== 0 ||
         event.shiftKey ||
@@ -387,32 +545,28 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
         Math.hypot(event.clientX - down.x, event.clientY - down.y) > 5
       )
         return;
-      const ndc = screenToNdc(
-        event.clientX,
-        event.clientY,
-        renderer.domElement.getBoundingClientRect(),
-      );
-      ray.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), camera);
-      const picked = ray
-        .intersectObjects(dynamic.children, true)
-        .find((hit) => hit.object.userData.vehicleId);
+      setPointerRay(event);
+      const picked = pickBody();
       if (picked) {
-        current.current.onSelect(picked.object.userData.vehicleId);
+        current.current.onSelect(picked);
         return;
       }
       if (!current.current.pickMode) return;
       const hit = ray.ray.intersectPlane(
-        new THREE.Plane(new THREE.Vector3(0, 0, 1), 0),
+        floorPlane,
         new THREE.Vector3(),
       );
-      if (hit && inArena(hit, { x: xLimit, y: yLimit }))
+      if (hit && inArena(hit, current.current.positionLimits ?? { x: xLimit, y: yLimit }))
         current.current.onTarget(
           Number(hit.x.toFixed(2)),
           Number(hit.y.toFixed(2)),
         );
     };
-    renderer.domElement.addEventListener("pointerdown", onDown);
-    renderer.domElement.addEventListener("pointerup", onUp);
+    canvas.addEventListener("pointerdown", onDown, true);
+    canvas.addEventListener("pointermove", onMove);
+    canvas.addEventListener("pointerup", onUp);
+    canvas.addEventListener("pointercancel", cancelPointer);
+    canvas.addEventListener("lostpointercapture", cancelPointer);
     let last: Props | null = null;
     let frame = 0;
     const draw = () => {
@@ -494,7 +648,8 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
                 0.55,
               ),
             );
-          dynamic.add(robot(body, body.id === p.selectedId, palette, p.view));
+          const selected = body.id === p.selectedId;
+          dynamic.add(p.pointMasses ? pointMass(body, selected, p.view) : robot(body, selected, palette, p.view));
         }
         if (p.preset)
           for (const position of p.preset.positions)
@@ -565,18 +720,25 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
       cancelAnimationFrame(frame);
       observer.disconnect();
       controls.dispose();
-      renderer.domElement.removeEventListener("pointerdown", onDown);
-      renderer.domElement.removeEventListener("pointerup", onUp);
+      canvas.removeEventListener("pointerdown", onDown, true);
+      canvas.removeEventListener("pointermove", onMove);
+      canvas.removeEventListener("pointerup", onUp);
+      canvas.removeEventListener("pointercancel", cancelPointer);
+      canvas.removeEventListener("lostpointercapture", cancelPointer);
+      cancelDrag();
       disposeGroup(scene);
       renderer.dispose();
       renderer.forceContextLoss();
       renderer.domElement.remove();
     };
-  }, [props.view, palette, xLimit, yLimit, fitX, fitY, mapAxes]);
+  }, [props.view, props.showArena, palette, xLimit, yLimit, fitX, fitY, mapAxes]);
 
   const viewX = fitX * ARENA_VIEW_MARGIN;
   const viewY = fitY * ARENA_VIEW_MARGIN;
   const axisScale = Math.max(xLimit, yLimit);
+  const fallbackPoint = (event: PointerEvent, map: SVGSVGElement) => toFallbackWorld(
+    event.clientX, event.clientY, map.getBoundingClientRect(), { x: fitX, y: fitY },
+  );
 
   return (
     <div
@@ -602,6 +764,15 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
             className="fallback-map"
             aria-label="场地二维兼容地图"
             viewBox={`${-viewX} ${-viewY} ${viewX * 2} ${viewY * 2}`}
+            onPointerMove={(event) => {
+              if (drag.current) void moveDrag(event.nativeEvent, fallbackPoint(event.nativeEvent, event.currentTarget));
+            }}
+            onPointerUp={(event) => {
+              if (drag.current) void moveDrag(event.nativeEvent, fallbackPoint(event.nativeEvent, event.currentTarget));
+              endDrag(event.nativeEvent);
+            }}
+            onPointerCancel={(event) => cancelPointer(event.nativeEvent)}
+            onLostPointerCapture={(event) => cancelPointer(event.nativeEvent)}
             onClick={(event) => {
               if (!props.pickMode) return;
               const point = toFallbackWorld(
@@ -610,7 +781,7 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
                 event.currentTarget.getBoundingClientRect(),
                 { x: fitX, y: fitY },
               );
-              if (inArena(point, { x: xLimit, y: yLimit }))
+              if (inArena(point, props.positionLimits ?? { x: xLimit, y: yLimit }))
                 props.onTarget(
                   Number(point.x.toFixed(2)),
                   Number(point.y.toFixed(2)),
@@ -639,16 +810,18 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
               height={viewY * 2}
               fill="url(#grid)"
             />
-            <rect
-              x={-xLimit}
-              y={-yLimit}
-              width={xLimit * 2}
-              height={yLimit * 2}
-              fill="none"
-              stroke="var(--color-map-boundary)"
-              strokeWidth=".012"
-              strokeDasharray=".04 .04"
-            />
+            {props.showArena && (
+              <rect
+                x={-xLimit}
+                y={-yLimit}
+                width={xLimit * 2}
+                height={yLimit * 2}
+                fill="none"
+                stroke="var(--color-map-boundary)"
+                strokeWidth=".012"
+                strokeDasharray=".04 .04"
+              />
+            )}
             {props.layers.axes && (
               <g role="group" aria-label="地图坐标轴" fontSize={axisScale * 0.055} strokeWidth=".018">
                 <g stroke="var(--color-map-axis-x)" fill="var(--color-map-axis-x)">
@@ -757,6 +930,11 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
                 role="button"
                 aria-label={`地图选择 ${body.id}`}
                 tabIndex={0}
+                onPointerDown={(event) => {
+                  const map = event.currentTarget.ownerSVGElement!;
+                  if (beginDrag(event.nativeEvent, body.id, fallbackPoint(event.nativeEvent, map), event.currentTarget))
+                    event.stopPropagation();
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") props.onSelect(body.id);
                 }}
@@ -774,24 +952,36 @@ const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
                     fill="none"
                   />
                 )}
-                <circle
-                  cx={body.x}
-                  cy={-body.y}
-                  r={body.id === props.selectedId ? ".19" : ".15"}
-                  fill={body.color}
-                  opacity=".16"
-                  stroke={body.color}
-                  strokeWidth=".015"
-                />
-                <rect
-                  x={body.x - 0.1}
-                  y={-body.y - 0.07}
-                  width=".2"
-                  height=".14"
-                  rx=".025"
-                  fill={body.color}
-                  transform={`rotate(${(-body.yaw * 180) / Math.PI} ${body.x} ${-body.y})`}
-                />
+                {props.pointMasses ? (
+                  <>
+                    {body.id === props.selectedId && (
+                      <circle cx={body.x} cy={-body.y} r={selectionRadius}
+                        fill="none" stroke={body.color} strokeWidth=".012" />
+                    )}
+                    <circle cx={body.x} cy={-body.y} r={pointRadius} fill={body.color} />
+                  </>
+                ) : (
+                  <>
+                    <circle
+                      cx={body.x}
+                      cy={-body.y}
+                      r={body.id === props.selectedId ? ".19" : ".15"}
+                      fill={body.color}
+                      opacity=".16"
+                      stroke={body.color}
+                      strokeWidth=".015"
+                    />
+                    <rect
+                      x={body.x - 0.1}
+                      y={-body.y - 0.07}
+                      width=".2"
+                      height=".14"
+                      rx=".025"
+                      fill={body.color}
+                      transform={`rotate(${(-body.yaw * 180) / Math.PI} ${body.x} ${-body.y})`}
+                    />
+                  </>
+                )}
                 {props.layers.labels && (
                   <text
                     x={body.x}

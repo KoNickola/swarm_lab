@@ -39,7 +39,9 @@ export function validatePositionPreset(
       !finite(p.y, -yLimit, yLimit) ||
       !finite(p.yaw, -Math.PI, Math.PI)
     )
-      throw new Error("初始位置必须位于场地内，且车辆 ID 不重复");
+      throw new Error(limit === Infinity
+        ? "初始位置和航向必须有效，且车辆 ID 不重复"
+        : "初始位置必须位于场地内，且车辆 ID 不重复");
     ids.add(p.vehicleId);
   }
 }
@@ -54,7 +56,7 @@ export function loadPresets(storage: Pick<Storage, "getItem">): InitialPosePrese
   const presets = (value: unknown): InitialPosePreset[] =>
     Array.isArray(value) ? value.filter((item): item is InitialPosePreset => {
       try {
-        validatePositionPreset(item, 20);
+        validatePositionPreset(item, Infinity);
         return true;
       } catch {
         return false;
@@ -77,7 +79,7 @@ export function loadPresets(storage: Pick<Storage, "getItem">): InitialPosePrese
 }
 
 export function savePresets(storage: Pick<Storage, "setItem">, presets: InitialPosePreset[]) {
-  for (const preset of presets) validatePositionPreset(preset, 20);
+  for (const preset of presets) validatePositionPreset(preset, Infinity);
   storage.setItem(PRESET_KEY, JSON.stringify(presets));
 }
 

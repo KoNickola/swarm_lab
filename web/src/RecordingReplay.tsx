@@ -14,6 +14,7 @@ interface Recording {
   file_name?: string;
   recording_name?: string;
   topic_prefix?: string;
+  streams?: { kind: string; source?: string }[];
   status: "completed" | "interrupted" | "legacy";
   duration_s?: number;
   sample_count?: number;
@@ -32,6 +33,14 @@ interface Run {
 const colors = ["#53d7ee", "#fac269", "#9df08b", "#bd9afa", "#ff8ca7"];
 const formatDate = (date: string) => new Date(date).toLocaleString("zh-CN");
 const recordingTitle = (record: Recording) => record.recording_name ?? record.file_name ?? "poses.csv";
+const poseSource = (record?: Recording) =>
+  record?.streams?.find((stream) => stream.kind === "pose.xy")?.source;
+
+function simulationLabel(record: Recording) {
+  const source = poseSource(record);
+  if (source === "numerical") return "纯数值仿真录制";
+  return source === "simulation" ? "平台仿真录制" : undefined;
+}
 
 function upperBound<T>(samples: T[], time: number, timestamp: (sample: T) => number) {
   let left = 0;
@@ -45,6 +54,8 @@ function upperBound<T>(samples: T[], time: number, timestamp: (sample: T) => num
 }
 
 function Player({ run, children, arenaLimits }: { run: Run | null; children: ReactNode; arenaLimits: Point }) {
+  const showArena = Boolean(run && !simulationLabel(run.metadata) &&
+    !(run.metadata.status === "legacy" && run.metadata.storage_path?.group?.includes("__simulation")));
   const frames = useMemo(() => {
     const grouped = new Map<string, Map<string, Pose[]>>();
     for (const pose of run?.samples ?? []) {
@@ -64,7 +75,7 @@ function Player({ run, children, arenaLimits }: { run: Run | null; children: Rea
   const [selectedId, setSelectedId] = useState("");
   const [view, setView] = useState<"2d" | "3d">("2d");
   const [layers, setLayers] = useState<Layers>({
-    axes: true, trails: true, topology: false, obstacles: false, labels: true,
+    axes: true, trails: false, topology: false, obstacles: false, labels: true,
   });
   const sampledObjects = frames.get(frame);
   const hasSamples = Boolean(run?.samples.length);
@@ -145,7 +156,9 @@ function Player({ run, children, arenaLimits }: { run: Run | null; children: Rea
       <ReplayBodySidebar key={run?.metadata.run_id} bodies={readings} selectedId={selectedId} onSelect={setSelectedId} />
       <MapCard
         map={{
-          bodies, selectedId, view, arenaLimits, fitLimits, layers, edges: [], target: null, pickMode: false,
+          pointMasses: poseSource(run?.metadata) === "numerical",
+          showArena, arenaLimits: showArena ? arenaLimits : undefined,
+          bodies, selectedId, view, fitLimits, layers, edges: [], target: null, pickMode: false,
           onSelect: setSelectedId, onTarget: () => {},
         }}
         sceneLabel="回放场景"
@@ -176,7 +189,7 @@ function Player({ run, children, arenaLimits }: { run: Run | null; children: Rea
             <output aria-live="off"><span>{time.toFixed(2)}</span> / {duration.toFixed(2)} s</output>
           </div>
           {run && bodies.length === 0 && (
-            <p className="replay-status">{hasSamples ? "当前时刻在此坐标系中没有有效位姿。" : "此记录没有可回放的动捕位姿。"}</p>
+            <p className="replay-status">{hasSamples ? "当前时刻在此坐标系中没有有效位姿。" : "此记录没有可回放的位姿。"}</p>
           )}
           {children}
         </>}
@@ -239,7 +252,7 @@ function RecordingTree({ runs, runId, onOpen }: {
             <span className="recording-card-meta">
               <span>{item.status === "legacy" ? "历史轨迹"
                 : item.status === "interrupted" ? "记录不完整" : `${(item.duration_s ?? 0).toFixed(1)} s`}</span>
-              {item.topic_prefix ?? item.file_name}
+              {simulationLabel(item) ?? item.topic_prefix ?? item.file_name}
             </span>
             <small title={item.storage_path?.run}>{item.storage_path?.run ?? item.run_id.slice(-8)}</small>
           </button>
@@ -350,7 +363,7 @@ export default function RecordingReplay({ runId, onOpen, arenaLimits }: {
   const run = selected?.run ?? null;
 
   return (
-    <main className="recording-replay" aria-label="动捕回放">
+    <main className="recording-replay" aria-label="位姿回放">
       <Player run={run} arenaLimits={arenaLimits}>
         {!runId && <p className="replay-status">从右侧记录列表选择一次录制。</p>}
         {runId && !selected && <p className="replay-status" role="status">正在读取录制…</p>}
@@ -360,6 +373,7 @@ export default function RecordingReplay({ runId, onOpen, arenaLimits }: {
             <strong>{recordingTitle(run.metadata)}</strong>
             <span>{formatDate(run.metadata.created_at)}</span>
             <span>{run.metadata.sample_hz} Hz</span>
+            {simulationLabel(run.metadata) && <span>{simulationLabel(run.metadata)}</span>}
             <span>{run.metadata.status === "legacy" ? "历史轨迹" : run.metadata.status === "interrupted" ? "记录不完整" : "已保存"}</span>
           </p>
         )}

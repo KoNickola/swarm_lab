@@ -1,4 +1,4 @@
-"""Record pose-only motion-capture snapshots for the web replay page."""
+"""Record pose snapshots for the web replay page."""
 
 import csv
 from datetime import datetime, timezone
@@ -39,19 +39,22 @@ def pose_filename(value):
     return name + ".csv"
 
 
-class MocapRecording:
+class PoseRecording:
     """Sample fresh poses on a worker independent of the vehicle control loop."""
 
-    def __init__(self, root, source, ros_version, topic_prefix, *, file_name, sample_hz):
+    def __init__(self, root, get_snapshot, *, file_name, sample_hz, source,
+                 ros_version=None, topic_prefix=None, remember_directory=None):
         run_id = uuid4().hex
         self.directory = root / run_id
-        self.source = source
+        self.get_snapshot = get_snapshot
         self.file_name = file_name
         self.interval = 1 / sample_hz
         self.started = time.monotonic()
         self.stop_event = Event()
         self.finished = Event()
         self.error = ""
+        self.destination_warning = ""
+        self.remember_directory = remember_directory
         self.metadata = {
             "schema_version": 1,
             "run_id": run_id,
@@ -61,11 +64,11 @@ class MocapRecording:
             "sample_hz": sample_hz,
             "position_unit": "m",
             "yaw_unit": "rad",
-            "ros_version": ros_version,
-            "topic_prefix": topic_prefix,
-            "streams": [{"kind": "pose.xy", "version": 1, "file": file_name, "source": "mocap"}],
+            "streams": [{"kind": "pose.xy", "version": 1, "file": file_name, "source": source}],
         }
-        self.thread = Thread(target=self._record, name="swarm-mocap-recording", daemon=True)
+        if source == "mocap":
+            self.metadata.update(ros_version=ros_version, topic_prefix=topic_prefix)
+        self.thread = Thread(target=self._record, name="swarm-pose-recording", daemon=True)
         self.thread.start()
 
     def _write_manifest(self):
@@ -76,17 +79,22 @@ class MocapRecording:
     def _record(self):
         count = 0
         entities = set()
+        manifest_written = False
         try:
             self.directory.mkdir(parents=True)
+            self.directory = self.directory.resolve()
             self._write_manifest()
+            manifest_written = True
             with (self.directory / self.file_name).open("w", newline="", encoding="utf-8") as output:
                 writer = csv.writer(output)
                 writer.writerow(COLUMNS)
+                if self.remember_directory is not None:
+                    self.destination_warning = self.remember_directory(self.directory.parent)
                 next_flush = self.started
                 while not self.stop_event.is_set():
                     now = time.monotonic()
                     try:
-                        snapshot = self.source.get_snapshot()
+                        snapshot = self.get_snapshot()
                     except Exception:
                         snapshot = None
                     if snapshot is not None:
@@ -107,14 +115,16 @@ class MocapRecording:
                         next_flush = now + 1
                     self.stop_event.wait(max(0, now + self.interval - time.monotonic()))
         except Exception as error:
-            self.error = str(error)
+            prefix = "无法在所选目录创建录制：" if not manifest_written else ""
+            self.error = prefix + str(error)
         try:
             self.metadata.update(status="interrupted" if self.error else "completed",
                                  sample_count=count, duration_s=time.monotonic() - self.started,
                                  entities=[{"id": name} for name in sorted(entities)])
-            self._write_manifest()
+            if manifest_written:
+                self._write_manifest()
         except OSError as error:
-            self.error = str(error)
+            self.error = self.error or str(error)
         finally:
             self.finished.set()
 
@@ -125,9 +135,43 @@ class RecordingLibrary:
     def __init__(self, root, extra_roots=()):
         self.legacy_root = (Path(__file__).resolve().parents[2] / root).resolve()
         self.root = self.legacy_root / "web_mocap"
+        self.destination_index = self.root / ".destinations"
         roots = dict.fromkeys([self.root.resolve(), *(Path(path).expanduser().resolve() for path in extra_roots)])
         self.destinations = {("default" if index == 0 else "archive-%d" % index): path
                              for index, path in enumerate(roots)}
+        for marker in sorted(self.destination_index.glob("custom-*.json")):
+            if marker.is_symlink():
+                continue
+            try:
+                path = Path(json.loads(marker.read_text(encoding="utf-8")))
+                if path.is_absolute() and marker.stem == self._custom_key(path) and path not in self.destinations.values():
+                    self.destinations[marker.stem] = path
+            except (OSError, TypeError, ValueError):
+                continue
+
+    @staticmethod
+    def _custom_key(path):
+        return "custom-" + sha256(str(path).encode("utf-8")).hexdigest()
+
+    def remember(self, path):
+        """Keep an explicitly chosen directory available to replay and future sessions."""
+        if path == self.destinations["default"]:
+            return ""
+        key = self._custom_key(path)
+        if path not in self.destinations.values():
+            self.destinations = {**self.destinations, key: path}
+        try:
+            self.destination_index.mkdir(parents=True, exist_ok=True)
+            saved = self.destination_index / (key + ".json")
+            if saved.is_file() and not saved.is_symlink():
+                return ""
+            with TemporaryDirectory(dir=self.destination_index, prefix=".save-") as temporary:
+                marker = Path(temporary) / saved.name
+                marker.write_text(json.dumps(str(path), ensure_ascii=False), encoding="utf-8")
+                marker.replace(saved)
+        except OSError as error:
+            return "自定义录制目录已用于本次录制，但无法保存为下次启动的选项：" + str(error)
+        return ""
 
     def options(self):
         return {"sampleRates": SAMPLE_RATES, "defaultSampleHz": DEFAULT_SAMPLE_HZ,
@@ -136,11 +180,24 @@ class RecordingLibrary:
     def settings(self, payload):
         destination = payload.get("destination", "default")
         sample_hz = payload.get("sampleHz", DEFAULT_SAMPLE_HZ)
-        if not isinstance(destination, str) or destination not in self.destinations:
-            raise ValueError("请选择可用的录制保存路径")
         if type(sample_hz) is not int or sample_hz not in SAMPLE_RATES:
             raise ValueError("请选择可用的录制帧率")
-        return self.destinations[destination], pose_filename(payload.get("fileName", "")), sample_hz
+        custom = "destinationPath" in payload
+        if custom:
+            raw = payload["destinationPath"]
+            if ("destination" in payload and destination != "custom") or not isinstance(raw, str) or "\0" in raw:
+                raise ValueError("请提供一个有效的自定义录制目录")
+            try:
+                root = Path(raw.strip()).expanduser()
+            except RuntimeError:
+                raise ValueError("无法展开自定义录制目录，请填写绝对路径") from None
+            if not root.is_absolute():
+                raise ValueError("请填写本机绝对目录路径，例如 /home/user/recordings")
+        else:
+            if not isinstance(destination, str) or destination not in self.destinations:
+                raise ValueError("请选择可用的录制保存路径")
+            root = self.destinations[destination]
+        return root, pose_filename(payload.get("fileName", "")), sample_hz, self.remember if custom else None
 
     def list(self, active_id):
         entries = []
@@ -211,10 +268,10 @@ class RecordingLibrary:
                 or metadata.get("run_id") != directory.name
                 or not isinstance(metadata.get("created_at"), str)
                 or metadata.get("status") not in ("recording", "completed", "interrupted")):
-            raise ValueError("动捕记录格式无效")
+            raise ValueError("位姿记录格式无效")
         streams = metadata.get("streams", [])
         if not isinstance(streams, list):
-            raise ValueError("动捕记录通道格式无效")
+            raise ValueError("位姿记录通道格式无效")
         file_name = next((item.get("file") for item in streams
                           if isinstance(item, dict) and item.get("kind") == "pose.xy"), "poses.csv")
         if (pose_filename(file_name) != file_name or (directory / file_name).is_symlink()):
@@ -235,11 +292,11 @@ class RecordingLibrary:
             directory, metadata = self.analysis_source(run_id, active_id)
             return self._read_poses(directory, metadata, legacy=True)
         if not RUN_ID.fullmatch(run_id) or run_id == active_id:
-            raise ValueError("请选择已结束的动捕记录")
+            raise ValueError("请选择已结束的位姿记录")
         directory = next((root / run_id for root in self.destinations.values()
                           if (root / run_id).is_dir() and not (root / run_id).is_symlink()), None)
         if directory is None:
-            raise ValueError("动捕记录不存在")
+            raise ValueError("位姿记录不存在")
         return self._read_poses(directory, self._metadata(directory))
 
     def import_recording(self, manifest, file_name, csv_text):
@@ -301,7 +358,9 @@ class RecordingLibrary:
             "status": status if status != "recording" else "interrupted",
             "time_base": "monotonic_seconds_since_recording_start",
             "sample_hz": rate, "position_unit": "m", "yaw_unit": "rad",
-            "streams": [{"kind": "pose.xy", "version": 1, "file": file_name, "source": "mocap"}],
+            "streams": [{"kind": "pose.xy", "version": 1, "file": file_name,
+                         "source": pose_stream.get("source") if pose_stream.get("source") in ("simulation", "numerical")
+                         else "mocap"}],
             "duration_s": duration, "sample_count": count,
             "entities": [{"id": entity} for entity in sorted(entities)],
         }

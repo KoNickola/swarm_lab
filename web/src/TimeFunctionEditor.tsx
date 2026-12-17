@@ -1,11 +1,16 @@
 /* Hallmark · pre-emit critique: P4 H4 E4 S5 R5 V4 */
 import { useRef } from "react";
+import { ChevronDown } from "lucide-react";
+import NumericInput from "./NumericInput";
 import {
   defaultTimeFunction, evaluateTimeFunction, isPythonCoefficient, previewDuration, timeFunctionErrors,
   type TimeFunction, type TimeSegment,
 } from "./timeFunctions";
 
-type Props = { coefficients: unknown; count: number; locked: boolean; onChange: (value: unknown) => void };
+type Props = {
+  coefficients: unknown; count: number; locked: boolean; onChange: (value: unknown) => void;
+  labels?: readonly string[]; help?: string;
+};
 
 function CurvePreview({ spec, label }: { spec: TimeFunction; label: string }) {
   if (timeFunctionErrors(spec).length) return null;
@@ -26,7 +31,7 @@ function CurvePreview({ spec, label }: { spec: TimeFunction; label: string }) {
   </figure>;
 }
 
-export default function TimeFunctionEditor({ coefficients, count, locked, onChange }: Props) {
+export default function TimeFunctionEditor({ coefficients, count, locked, onChange, labels, help }: Props) {
   // Keep source references available while this configuration's editor is mounted.
   const originals = useRef<unknown>(structuredClone(coefficients));
   const fixed = Array.isArray(coefficients);
@@ -36,19 +41,19 @@ export default function TimeFunctionEditor({ coefficients, count, locked, onChan
     onChange(next);
   };
   const number = (label: string, value: unknown, update: (v: number | null) => void, nullable = false) => (
-    <label className="field real-parameter-field" key={label}><span>{label.replace(/^模态 \d+(?:时间段 \d+)?\s*/, "")}</span>
-      <input type="number" aria-label={label} disabled={locked} step="any" value={typeof value === "number" ? value : ""}
+    <label className="field real-parameter-field" key={label}><span>{label.replace(/^(?:模态 \d+|[XY] 速度)(?:时间段 \d+)?\s*/, "")}</span>
+      <NumericInput aria-label={label} disabled={locked} step="any" value={typeof value === "number" ? value : null}
         placeholder={nullable ? label.includes("循环") ? "留空表示不循环" : "留空表示不限时" : undefined}
-        onChange={(e) => update(nullable && e.target.value === "" ? null : Number(e.target.value))} />
+        nullable={nullable} onValueChange={update} />
     </label>
   );
   return <div className="time-function-editor">
-    <p className="field-help">时间从实验有效控制的 0 s 起算。分段之间的空档返回 0；末段结束时间留空则持续运行。系数与模态向量相乘，实际速度受控制器限幅。</p>
+    <p className="field-help">{help ?? "时间从实验有效控制的 0 s 起算。分段之间的空档返回 0；末段结束时间留空则持续运行。系数与模态向量相乘，实际速度受控制器限幅。"}</p>
     {!fixed ? <>
       <code className="task-callable">{JSON.stringify(coefficients)}</code>
       <button className="button secondary" disabled={locked} onClick={() => onChange(Array(count).fill(0))}>改用逐模态系数</button>
     </> : coefficients.map((value, index) => {
-      const label = `模态 ${index + 1}`;
+      const label = labels?.[index] ?? `模态 ${index + 1}`;
       const original = Array.isArray(originals.current) ? originals.current[index] : undefined;
       const source = isPythonCoefficient(original) ? original : isPythonCoefficient(value) ? value : undefined;
       const candidate = value && typeof value === "object" && "$time_function" in value ? value.$time_function
@@ -62,16 +67,19 @@ export default function TimeFunctionEditor({ coefficients, count, locked, onChan
       return <details className="time-mode" key={index} open={index === 0 ? true : undefined}>
         <summary>{label} · {kind === "fixed" ? "固定系数" : kind === "custom" ? "自定义时间函数" : kind === "segments" ? "分段时间函数" : kind === "sine" ? "正弦函数" : "待修正"}</summary>
         <label className="field real-parameter-field"><span>系数类型</span>
-          <select aria-label={`${label}系数类型`} disabled={locked} value={kind}
-            onChange={(e) => {
-              const type = e.target.value;
-              if (type === kind) return;
-              change(index, type === "fixed" ? 0 : type === "custom" && source ? source : { $time_function: defaultTimeFunction(type as TimeFunction["kind"]) });
-            }}>
-            <option value="fixed">固定系数</option><option value="segments">分段时间函数</option><option value="sine">正弦函数</option>
-            {source && !source.$time_function && <option value="custom">自定义时间函数</option>}
-            {kind === "invalid" && <option value="invalid">无效配置，请重新选择</option>}
-          </select>
+          <span className="select-field time-function-select">
+            <select aria-label={`${label}系数类型`} aria-invalid={kind === "invalid" || undefined} disabled={locked} value={kind}
+              onChange={(e) => {
+                const type = e.target.value;
+                if (type === kind) return;
+                change(index, type === "fixed" ? 0 : type === "custom" && source ? source : { $time_function: defaultTimeFunction(type as TimeFunction["kind"]) });
+              }}>
+              <option value="fixed">固定系数</option><option value="segments">分段时间函数</option><option value="sine">正弦函数</option>
+              {source && !source.$time_function && <option value="custom">自定义时间函数</option>}
+              {kind === "invalid" && <option value="invalid">无效配置，请重新选择</option>}
+            </select>
+            <ChevronDown size={16} aria-hidden="true" />
+          </span>
         </label>
         {typeof value === "number" && number(`${label} 固定系数`, value, (v) => change(index, v ?? 0))}
         {kind === "custom" && <p className="field-help">此函数包含当前编辑器无法准确表示的表达式，已保留原实现。可选择分段或正弦来重新设计。</p>}
@@ -94,10 +102,13 @@ export default function TimeFunctionEditor({ coefficients, count, locked, onChan
                 <summary>{segment.curve === "step" ? "阶跃 · 无渐变" : `${segment.curve === "linear" ? "线性渐变" : "余弦平滑"} · ${typeof segment.ramp_s === "number" ? segment.ramp_s : "?"} s`}</summary>
                 <div className="real-parameter-grid">
                   <label className="field real-parameter-field"><span>两端渐变曲线</span>
-                    <select aria-label={`${prefix}渐变曲线`} value={segment.curve} disabled={locked}
-                      onChange={(e) => segmentUpdate(s, { curve: e.target.value as TimeSegment["curve"], ...(e.target.value === "step" ? { ramp_s: 0 } : {}) })}>
-                      <option value="step">阶跃</option><option value="linear">线性渐变</option><option value="cosine">余弦平滑</option>
-                    </select>
+                    <span className="select-field time-function-select">
+                      <select aria-label={`${prefix}渐变曲线`} value={segment.curve} disabled={locked}
+                        onChange={(e) => segmentUpdate(s, { curve: e.target.value as TimeSegment["curve"], ...(e.target.value === "step" ? { ramp_s: 0 } : {}) })}>
+                        <option value="step">阶跃</option><option value="linear">线性渐变</option><option value="cosine">余弦平滑</option>
+                      </select>
+                      <ChevronDown size={16} aria-hidden="true" />
+                    </span>
                   </label>
                   {number(`${prefix}渐变 / s`, segment.ramp_s, (v) => segmentUpdate(s, { ramp_s: v ?? 0 }))}
                 </div>

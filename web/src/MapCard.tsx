@@ -82,7 +82,7 @@ export default function MapCard({
         </div>
         <div className="map-coordinate-label">
           <span>X <i /> Y{view === "3d" && <> <i /> Z</>}</span>
-          <small>场地 {width} × {height} m</small>
+          {map.showArena && <small>场地 {width} × {height} m</small>}
         </div>
         <div className="map-tools">
           <IconButton label="放大地图" onClick={() => mapRef.current?.zoom(1.2)}><Plus size={16} /></IconButton>
@@ -101,7 +101,8 @@ export default function MapCard({
       <div className="map-footer">
         <span>
           <MousePointer2 size={12} />
-          {view === "2d" ? "左键拖动平移 · 滚轮缩放" : "左键旋转 · Shift＋左键平移 · 滚轮缩放"}
+          {map.onDragBody ? "拖动机器人领航 · 拖动空白处调整视角 · 滚轮缩放"
+            : view === "2d" ? "左键拖动平移 · 滚轮缩放" : "左键旋转 · Shift＋左键平移 · 滚轮缩放"}
         </span>
         <span>
           {layers.topology && <><i className="legend-edge" />拓扑连接</>}

@@ -9,6 +9,7 @@ from math import isfinite
 import os
 from queue import Empty, Queue
 import re
+import sys
 from threading import Event, RLock, Thread
 import time
 import xmlrpc.client
@@ -27,10 +28,13 @@ from swarm.web_bridge.configuration import configure, plain, save_config, topolo
 from swarm.web_bridge.formation_preview import formation_previews
 from swarm.web_bridge.mocap import FreshRosMocapSource
 from swarm.web_bridge.mocap_process import ProcessMocapSource
-from swarm.web_bridge.recording import MocapRecording, RecordingLibrary
+from swarm.web_bridge.recording import PoseRecording, RecordingLibrary
 from swarm.web_bridge.positioning import PositionQueuePlanner, PositioningFilter, arena_half_extents, resolve_positioning_models
 from swarm.web_bridge.ros2_mocap import Ros2MocapSource
-from swarm.web_bridge.simulation import SimulatedChassis, SimulatedWheelDriver
+from swarm.web_bridge.simulation import (
+    NumericalActuator, NumericalSimulation, SimulatedChassis, SimulatedWheelDriver, SimulationLeaderActuator, SimulationLeaderFilter,
+)
+from swarm.web_bridge.time_configuration import restore_coefficients
 
 
 class _MasterTransport(xmlrpc.client.Transport):
@@ -132,10 +136,11 @@ class DeviceRuntime:
         self.source_factory = source_factory
         self.actuator_factory = actuator_factory
         self.telemetry_factory = telemetry_factory
-        if experiment_mode not in ("simulation", "real"):
+        if experiment_mode not in ("simulation", "numerical", "real"):
             raise ValueError("无效的实验模式")
         self.experiment_mode = experiment_mode
         self.source = self._simulation_source(self.config) if self.simulating else None
+        self._published_simulation = (None, None)
         self.recording_library = RecordingLibrary(
             self.config.runtime.telemetry.record_root, recording_dirs)
         self.recording = None
@@ -163,7 +168,8 @@ class DeviceRuntime:
         self.commands = Queue()
         self.stop_generation = 0
         self.view = {}
-        self._log("仿真实验已就绪" if self.simulating else "真实实验服务已启动，等待动捕连接")
+        self._log({"numerical": "纯数值仿真已就绪", "simulation": "平台仿真已就绪",
+                   "real": "真实实验服务已启动，等待动捕连接"}[self.experiment_mode])
         self._publish()
         self.thread = Thread(target=self._work, name="swarm-web-runtime", daemon=True)
         self.thread.start()
@@ -179,10 +185,18 @@ class DeviceRuntime:
 
     @property
     def simulating(self):
-        return self.experiment_mode == "simulation"
+        return self.experiment_mode in ("simulation", "numerical")
 
-    def _simulation_source(self, config):
-        return SimulatedChassis(config, self.world_frame, self.arena_limit)
+    def _planner_config(self):
+        if self.experiment_mode != "numerical":
+            return self.config
+        # Subspace requires a finite limit. Accept every representable finite speed.
+        runtime = replace(self.config.runtime, command_speed_limit_mps=sys.float_info.max, duration_s=None)
+        return replace(self.config, runtime=runtime)
+
+    def _simulation_source(self, config, mode=None):
+        model = NumericalSimulation if (mode or self.experiment_mode) == "numerical" else SimulatedChassis
+        return model(config, self.world_frame, self.arena_limit)
 
     def heartbeat(self, client, experiment_mode=None):
         with self.lock:
@@ -229,7 +243,7 @@ class DeviceRuntime:
             if not state.valid or any(not isfinite(v) for v in (
                     state.x, state.y, state.z, state.yaw, state.vx, state.vy, state.vz)):
                 return name + " 缺少有效的实时 pose/twist，请检查话题和坐标系"
-            if abs(state.x) > x_limit or abs(state.y) > y_limit:
+            if not self.simulating and (abs(state.x) > x_limit or abs(state.y) > y_limit):
                 return name + " 超出实验场地"
             if positioning_ids is not None and state.frame_id.strip("/") != self.world_frame:
                 return name + " 的动捕坐标系与位置任务坐标系不一致"
@@ -279,7 +293,7 @@ class DeviceRuntime:
             if mode != "estop":
                 self.mode = "fault"
 
-    def _start(self, planner, mode, client, stop_generation):
+    def _start(self, planner, mode, client, stop_generation, *, experiment_config=None):
         placement = planner if isinstance(planner, PositionQueuePlanner) else None
         allow_simulation_retry = self.simulating and placement is None and self.mode == "fault"
         if self.armed or (self.mode != "idle" and not allow_simulation_retry):
@@ -290,27 +304,32 @@ class DeviceRuntime:
             self.positioning = placement
             if not self.output_allowed():
                 raise ValueError(self._feedback_error())
-            self._start_loop(planner, mode)
+            self._start_loop(planner, mode, experiment_config or self.config)
         except Exception:
             self._halt()
             raise
 
     def _feedback_error(self):
-        source = "仿真反馈" if self.simulating else "动捕"
-        return source + "未就绪、超出场地或页面心跳已过期"
+        if self.simulating:
+            return "仿真反馈未就绪或页面心跳已过期"
+        return "动捕未就绪、超出场地或页面心跳已过期"
 
-    def _start_loop(self, planner, mode):
-        run_name = self.config.name
+    def _start_loop(self, planner, mode, recording_config):
+        run_name = recording_config.name
         if self.simulating:
             run_name += "__simulation"
         positioning = isinstance(planner, PositionQueuePlanner)
-        recording_config = self.config
         avoidance = self.config.obstacle_avoidance
         obstacles = self.config.static_obstacles
         if positioning:
             run_name += "__positioning"
             telemetry_config = replace(self.config.runtime.telemetry, live_plot_enabled=False)
             recording_config = replace(self.config, runtime=replace(self.config.runtime, telemetry=telemetry_config))
+        if self.simulating:
+            # Web simulation saves poses only through the explicit recording controls.
+            telemetry_config = replace(recording_config.runtime.telemetry, record_enabled=False)
+            recording_config = replace(recording_config, runtime=replace(recording_config.runtime,
+                                                                         telemetry=telemetry_config))
         if mode == "resetting":
             if not avoidance.enabled:
                 obstacles = ()
@@ -320,26 +339,32 @@ class DeviceRuntime:
                                    static_obstacles=obstacles)
         telemetry = self.telemetry_factory(recording_config)
         velocity_filter = ArtificialPotentialField(
-            avoidance, self.config.runtime.command_speed_limit_mps, obstacles)
+            avoidance, self._planner_config().runtime.command_speed_limit_mps, obstacles)
         vehicle_ids = planner.vehicle_ids if positioning else self.config.vehicle_ids
+        actuators = {name: self.actuators[name] for name in vehicle_ids}
         if positioning:
             velocity_filter = PositioningFilter(planner, velocity_filter, self._positioning_obstacles)
+        elif self.simulating and self.source.leader_following:
+            velocity_filter = SimulationLeaderFilter(velocity_filter, self.source.leader_inputs)
+            if self.experiment_mode == "simulation":
+                actuators = {name: SimulationLeaderActuator(actuator, self.output_allowed)
+                             for name, actuator in actuators.items()}
         self.loop = ControlLoop(
             control_hz=self.config.runtime.control_hz,
             stop_on_loss_of_mocap=True,
             state_source=ExperimentStateSource(self.source, vehicle_ids), planner=planner,
-            actuators={name: self.actuators[name] for name in vehicle_ids}, telemetry=telemetry,
+            actuators=actuators, telemetry=telemetry,
             shutdown_requested=self.closed.is_set,
             velocity_filter=velocity_filter,
             control_space=self.config.control_space,
-            duration_s=self.config.runtime.duration_s,
+            duration_s=recording_config.runtime.duration_s,
         )
         self.started_at = time.monotonic()
         self.elapsed = 0.0
         self.stage = None
         self.mode = mode
-        label = "仿真" if self.simulating else "真实"
-        self._log("已启动" + label + ("实验" if mode == "running" else "位置闭环任务"), "success")
+        label = {"numerical": "纯数值仿真", "simulation": "平台仿真", "real": "真实实验"}[self.experiment_mode]
+        self._log("已启动" + label + ("" if mode == "running" else "位置闭环任务"), "success")
 
     def _acquire_control(self, client, stop_generation, positioning_ids=None, *, models=None):
         if self.monitor_only:
@@ -358,7 +383,10 @@ class DeviceRuntime:
             config = replace(config, vehicles=tuple(vehicle for vehicle in config.vehicles
                                                    if vehicle.vehicle_id in positioning_ids
                                                    and vehicle.vehicle_id not in models))
-        actuators = factory(config, self) if config.vehicles else {}
+        if self.experiment_mode == "numerical":
+            actuators = {name: NumericalActuator(self.output_allowed) for name in config.vehicle_ids}
+        else:
+            actuators = factory(config, self) if config.vehicles else {}
         for name, (model, settings) in models.items():
             actuators[name] = model.build_actuator(name, settings, self.config, self, factory)
         with self.lock:
@@ -373,13 +401,13 @@ class DeviceRuntime:
             self.mode, self.fault = "idle", ""
 
     def _switch_experiment(self, target):
-        if target not in ("simulation", "real"):
-            raise ValueError("请选择仿真实验或真实实验")
+        if target not in ("simulation", "numerical", "real"):
+            raise ValueError("请选择有效的实验模式")
         if target == self.experiment_mode:
             return
         if self.mode == "estop":
             raise ValueError("请先解除急停，再切换实验模式")
-        replacement = self._simulation_source(self.config) if target == "simulation" else None
+        replacement = self._simulation_source(self.config, target) if target != "real" else None
         self._halt()
         if self.mode == "fault":
             raise ValueError(self.fault)
@@ -396,32 +424,85 @@ class DeviceRuntime:
         self.elapsed = 0.0
         with self.lock:
             self.experiment_mode = target
-        self._log("已切换至仿真实验" if self.simulating else "已切换至真实实验，等待动捕连接")
+        self._log({"numerical": "已切换至纯数值仿真", "simulation": "已切换至平台仿真",
+                   "real": "已切换至真实实验，等待动捕连接"}[target])
 
     def _finish_recording(self, recording):
         self.recording = None
+        label = "动捕" if recording.metadata["streams"][0]["source"] == "mocap" else "仿真"
+        if recording.destination_warning:
+            self._log(recording.destination_warning, "warning")
         if recording.error:
             self.recording_error = recording.error
-            self._log("动捕录制失败：" + recording.error, "warning")
+            self._log(label + "录制失败：" + recording.error, "warning")
         else:
             self.last_recording_id = recording.metadata["run_id"]
-            self._log("动捕记录已保存", "success")
+            self._log(label + "记录已保存", "success")
+
+    def _simulation_recording_snapshot(self, source):
+        # Sample a complete published cycle and keep its source tied to the recording.
+        published_source, snapshot = self._published_simulation
+        return snapshot if published_source is source else None
+
+    def _simulation_leader_command(self, action, payload, client, stop_generation):
+        if not self.simulating or self.config.algorithm != "subspace" or self.monitor_only:
+            raise ValueError("领航输入仅适用于可控制的 Subspace 仿真")
+        if payload.get("revision") != self.revision:
+            raise ValueError("实验配置已更新，请重新选择领航机器人")
+        running = self.mode == "running"
+        if self.mode != "idle" and not running:
+            raise ValueError("请先结束当前任务或解除急停")
+        if running and (client != self.owner or stop_generation != self.stop_generation
+                        or not self.output_allowed()):
+            raise ValueError("当前页面没有有效的仿真控制权")
+        if action == "simulation-leader-following":
+            if running or type(payload.get("enabled")) is not bool:
+                raise ValueError("请在待机时切换领航跟随模式")
+            self.source.leader_following = payload["enabled"]
+            if not self.source.leader_following:
+                self.source.leader_inputs.clear()
+            return
+        if not self.source.leader_following:
+            raise ValueError("请先启用领航跟随模式")
+        name = payload.get("vehicleId")
+        if not isinstance(name, str) or name not in self.config.vehicle_ids:
+            raise ValueError("请选择当前实验中的机器人")
+        if action == "simulation-leader-drag":
+            if payload.get("running") is not running:
+                raise ValueError("实验运行状态已改变，请重新拖动")
+            x, y = payload.get("x"), payload.get("y")
+            if any(type(value) not in (int, float) or not isfinite(value) for value in (x, y)):
+                raise ValueError("拖动目标坐标必须为有限数值")
+            self.source.drag_leader(name, x, y)
+        elif action == "simulation-leader-velocity":
+            inputs = restore_coefficients((), payload.get("velocity"))
+            if len(inputs) != 2:
+                raise ValueError("请提供世界坐标 X、Y 两个速度分量")
+            self.source.leader_inputs[name] = inputs
+        else:
+            self.source.leader_inputs.pop(name, None)
 
     def _command(self, action, payload, client, stop_generation):
         if action == "switch-experiment":
             self._switch_experiment(payload.get("mode"))
-        elif self.simulating and action in ("connect", "disconnect", "start_recording", "stop_recording"):
+        elif action in ("simulation-leader-following", "simulation-leader-drag",
+                        "simulation-leader-velocity", "simulation-leader-clear"):
+            self._simulation_leader_command(action, payload, client, stop_generation)
+        elif self.simulating and action in ("connect", "disconnect"):
             raise ValueError("该操作适用于真实实验")
         elif action == "start_recording":
             if self.recording is not None:
-                raise ValueError("已有动捕录制正在进行")
+                raise ValueError("已有录制正在进行")
             if self.source is None:
                 raise ValueError("请先连接动捕")
-            root, file_name, sample_hz = self.recording_library.settings(payload)
+            root, file_name, sample_hz, remember_directory = self.recording_library.settings(payload)
+            source = self.source
             self.recording_error = ""
-            self.recording = MocapRecording(
-                root, self.source, self.ros_version, self.mocap_prefix,
-                file_name=file_name, sample_hz=sample_hz)
+            self.recording = PoseRecording(
+                root, (lambda: self._simulation_recording_snapshot(source)) if self.simulating else source.get_snapshot,
+                source=self.experiment_mode if self.simulating else "mocap",
+                ros_version=self.ros_version, topic_prefix=self.mocap_prefix,
+                file_name=file_name, sample_hz=sample_hz, remember_directory=remember_directory)
         elif action == "stop_recording":
             if self.recording is not None:
                 self.recording.stop_event.set()
@@ -435,7 +516,10 @@ class DeviceRuntime:
             config = configure(payload.get("module"), payload.get("config"))
             previews = formation_previews(config)
             if self.simulating:
-                self.source = self._simulation_source(config)
+                source = self._simulation_source(config)
+                if self.recording is not None:
+                    self.recording.stop_event.set()
+                self.source = source
                 self.trails = {}
             self.config, self.module = config, payload["module"]
             self.revision += 1
@@ -503,7 +587,12 @@ class DeviceRuntime:
             self.owner = None
             self._log("已断开动捕，已释放控制权")
         elif action == "start":
-            self._start(build_swarm_planner(self.config), "running", client, stop_generation)
+            config = self._planner_config()
+            if self.simulating and self.source.leader_following:
+                # Keep every edge for follower feedback and disable both modal task inputs for this run.
+                control = replace(config.subspace_control, modes=None, coefficients=(), task_feedback=None)
+                config = replace(config, name=config.name + "__leader_follower", subspace_control=control)
+            self._start(build_swarm_planner(config), "running", client, stop_generation, experiment_config=config)
         elif action in ("move", "reset"):
             if payload.get("frame") != self.world_frame:
                 raise ValueError("位置任务要求车辆反馈就绪，且目标与反馈使用相同世界坐标系")
@@ -520,7 +609,9 @@ class DeviceRuntime:
                 if self.simulating or self.armed:
                     raise ValueError("请在真实实验待机时使用独立车型设置")
                 models = resolve_positioning_models(self.config, targets, bindings)
-            planner = PositionQueuePlanner(self.config, targets, self.arena_limits,
+            # Only physical vehicles require targets inside the configured arena.
+            target_limits = float("inf") if self.simulating else self.arena_limits
+            planner = PositionQueuePlanner(self._planner_config(), targets, target_limits,
                                            simultaneous=action == "reset", models=models)
             problem = self._feedback_problem(self.source.get_snapshot() if self.source else None,
                                              planner.vehicle_ids)
@@ -560,7 +651,7 @@ class DeviceRuntime:
             self._halt("fault", self._feedback_error() + "，已停车")
         if self.loop is not None:
             self.elapsed = time.monotonic() - self.started_at
-            duration = self.config.runtime.duration_s
+            duration = self.loop.duration_s
             if self.mode == "running" and duration is not None and self.elapsed >= duration:
                 self._halt(reason="实验达到配置时长，已停车")
                 return
@@ -574,14 +665,19 @@ class DeviceRuntime:
                 self._halt("fault", "运动指令被中断或发送失败，已停车")
             elif self.positioning and self.positioning.completed:
                 self._halt(reason="位置闭环任务完成，已停车")
-            elif self.simulating and not self.interrupt.is_set():
-                self.source.advance(frame.dt)
+            elif self.experiment_mode == "numerical" and not self.interrupt.is_set():
+                self.source.advance(frame.dt, {name: frame.planner.commands[name] for name in frame.actuations})
+            elif self.experiment_mode == "simulation" and not self.interrupt.is_set():
+                leaders = {name: command for name, command in frame.planner.commands.items()
+                           if command.is_leader} if self.mode == "running" and self.source.leader_following else None
+                self.source.advance(frame.dt, leaders)
 
     def _publish(self):
         try:
             snapshot = self.source.get_snapshot() if self.source else None
         except Exception:
             snapshot = None
+        self._published_simulation = (self.source, snapshot) if self.simulating else (None, None)
         if self.recording is not None and self.recording.finished.is_set():
             self._finish_recording(self.recording)
         def body_for(name, role, *, observation=False):
@@ -607,9 +703,13 @@ class DeviceRuntime:
             return body
 
         bodies = []
+        leader_following = self.simulating and self.source.leader_following
+        leader_inputs = self.source.leader_inputs if leader_following else {}
         for index, name in enumerate(self.config.vehicle_ids):
             role = "peer" if self.config.algorithm == "subspace" else (
                 "leader" if self.config.topology.leader_mask[index] else "follower")
+            if leader_following and self.positioning is None:
+                role = "leader" if name in leader_inputs else "follower"
             bodies.append(body_for(name, role))
         roles = {body["id"]: body["role"] for body in bodies}
         observed_ids = sorted(snapshot.states) if snapshot and not self.simulating else ()
@@ -626,6 +726,7 @@ class DeviceRuntime:
         with self.lock:
             self.view = dict(schemaVersion=1, connected=self.source is not None, armed=self.armed,
                              experimentMode=self.experiment_mode, mode=self.mode,
+                             simulationLeaderFollowing=leader_following, simulationLeaders=plain(leader_inputs),
                              configModule=self.module, config=plain(self.config),
                              revision=self.revision, bodies=bodies, elapsed=self.elapsed,
                              events=list(self.events),

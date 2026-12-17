@@ -34,18 +34,20 @@ import {
 } from "lucide-react";
 import RecordingReplay from "./RecordingReplay";
 import MapCard from "./MapCard";
+import NumericInput from "./NumericInput";
+import SimulationLeaderControls from "./SimulationLeaderControls";
 import PositionVehicleForm from "./PositionVehicleForm";
 import IconButton from "./IconButton";
 import DeviceConfigPanel from "./DeviceConfigPanel";
 import MocapPanel from "./MocapPanel";
 import { useDeviceSession } from "./deviceSession";
-import { arenaHalfExtents, DEFAULT_ARENA_LIMITS } from "./coordinates";
+import { arenaHalfExtents, DEFAULT_ARENA_LIMITS, inArena } from "./coordinates";
 import {
   loadPositionVehicles, loadPresets, positionVehicleAddress, presetMatches, savePositionVehicles,
   type PositionVehicleProfile,
   savePresets, validPositionAddress, validatePositionPreset,
 } from "./storage";
-import type { ExperimentMode, InitialPosePreset, Layers, MotionTarget } from "./types";
+import type { ExperimentMode, InitialPosePreset, Layers, MotionTarget, Point } from "./types";
 
 const modeLabels = {
   idle: "待机就绪",
@@ -102,21 +104,28 @@ export default function App() {
   const [visibleMocapIds, setVisibleMocapIds] = useState<Set<string> | null>(null);
   const device = useDeviceSession();
   const status = device.status;
-  const experimentMode = status?.experimentMode ?? "simulation";
+  const experimentMode = status?.experimentMode ?? "numerical";
   const realMode = experimentMode === "real";
+  const numerical = experimentMode === "numerical";
   const worldFrame = status?.worldFrame ?? "world";
   const arenaLimits = arenaHalfExtents(status?.arenaLimits ?? status?.arenaLimit ?? DEFAULT_ARENA_LIMITS);
+  const positionLimits = realMode ? arenaLimits : Infinity;
   const [analysisOpen, setAnalysisOpen] = useState(false);
   const [replayRun, setReplayRun] = useState<string | null>(null);
   const [recordingFileName, setRecordingFileName] = useState("");
   const [recordingDestination, setRecordingDestination] = useState("default");
+  const [recordingDirectory, setRecordingDirectory] = useState("");
   const [recordingSampleHz, setRecordingSampleHz] = useState<number | null>(null);
   const activeRecording = device.status?.activeRecording;
   const recordingOptions = device.status?.recordingOptions;
+  const recordingSource = realMode ? "动捕" : "仿真";
   const destinations = recordingOptions?.destinations ?? [{ id: "default", path: "默认路径" }];
   const destination = destinations.find((item) =>
-    activeRecording ? item.path === activeRecording.path : item.id === recordingDestination,
-  ) ?? destinations[0];
+    activeRecording ? item.path === activeRecording.path : item.id === recordingDestination);
+  const customDestination = activeRecording
+    ? recordingDestination === "custom" || !destination
+    : recordingDestination === "custom";
+  const destinationId = customDestination ? "custom" : (destination ?? destinations[0]).id;
   const sampleHz = activeRecording?.sampleHz ?? recordingSampleHz ?? recordingOptions?.defaultSampleHz ?? 20;
   const replayLocked = Boolean(status?.armed);
   const showAnalysis = analysisOpen && !replayLocked;
@@ -144,7 +153,7 @@ export default function App() {
   const [view, setView] = useState<"2d" | "3d">("2d");
   const [layers, setLayers] = useState<Layers>({
     axes: true,
-    trails: true,
+    trails: false,
     topology: true,
     obstacles: true,
     labels: true,
@@ -169,6 +178,13 @@ export default function App() {
   const showTopology = realMode ? showExperimentLayer : layers.topology;
   const listedBodies = realMode ? mocapBodies : state.bodies;
   const body = listedBodies.find((b) => b.id === selectedId) ?? listedBodies[0];
+  const showLeaderControls = !realMode && state.config?.algorithm === "subspace";
+  const leaderFollowing = showLeaderControls && Boolean(status?.simulationLeaderFollowing);
+  const canEditLeaders = device.available && !status?.monitorOnly
+    && (idle || (state.mode === "running" && device.ownsControl));
+  const canDragLeader = leaderFollowing && canEditLeaders && !pickMode;
+  const leaderCommand = (action: string, payload: Record<string, unknown>) =>
+    device.command(action, { revision: status?.revision, ...payload });
   const hasObservedVelocity = (id: string) =>
     mocapBodies.find((item) => item.id === id)?.velocityAvailable !== false;
   const configuredIds = new Set(state.bodies.map((body) => body.id));
@@ -194,7 +210,7 @@ export default function App() {
       !positionAddressErrors.has(body.id))) &&
     body.velocityAvailable !== false &&
     body.online && body.frameId.replace(/^\/+/, "") === worldFrame &&
-    Math.abs(body.x) <= arenaLimits.x && Math.abs(body.y) <= arenaLimits.y,
+    inArena(body, positionLimits),
   );
   const readyPositionIds = new Set(readyPositionBodies.map((body) => body.id));
   const canTarget = (id: string) =>
@@ -284,7 +300,7 @@ export default function App() {
 
   const save = (next = presets) => {
     try {
-      if (preset && next.includes(preset)) validatePositionPreset(preset, arenaLimits);
+      if (preset && next.includes(preset)) validatePositionPreset(preset, positionLimits);
       savePresets(window.localStorage, next);
       setNotice("");
       device.log("初始位置方案已保存到浏览器", "success");
@@ -346,7 +362,7 @@ export default function App() {
   const reset = () => {
     if (!preset || !canPosition || resetTargets.length === 0) return;
     try {
-      validatePositionPreset({ ...preset, positions: resetTargets }, arenaLimits);
+      validatePositionPreset({ ...preset, positions: resetTargets }, positionLimits);
       void move(resetTargets, true);
       setTarget(null);
       setPresetPreview(true);
@@ -425,12 +441,20 @@ export default function App() {
         <div className="source-toolbar panel">
           <div className="segmented" role="group" aria-label="实验模式">
             <button
-              aria-pressed={!realMode}
-              className={!realMode ? "active" : ""}
+              aria-pressed={numerical}
+              className={numerical ? "active" : ""}
+              disabled={device.busy || !device.available}
+              onClick={() => void switchExperiment("numerical")}
+            >
+              纯数值仿真
+            </button>
+            <button
+              aria-pressed={experimentMode === "simulation"}
+              className={experimentMode === "simulation" ? "active" : ""}
               disabled={device.busy || !device.available}
               onClick={() => void switchExperiment("simulation")}
             >
-              仿真实验
+              平台仿真
             </button>
             <button
               aria-pressed={realMode}
@@ -629,11 +653,14 @@ export default function App() {
             <MapCard
               map={{
                 bodies: realMode ? mapMocapBodies : state.bodies,
+                pointMasses: numerical,
                 selectedId: body?.id ?? "",
                 view,
                 layers: { ...layers, topology: showTopology, trails: layers.trails && !positioning },
                 edges: edges.filter(([a, b]) => !realMode || (mapMocapIds.has(a) && mapMocapIds.has(b))),
-                arenaLimits,
+                arenaLimits: realMode ? arenaLimits : undefined,
+                showArena: realMode,
+                positionLimits,
                 staticObstacles: (state.config?.static_obstacles as
                   { x: number; y: number; radius_m: number }[] | undefined) ?? [],
                 target,
@@ -641,6 +668,10 @@ export default function App() {
                 pickMode: pickMode && idle,
                 onSelect: selectBody,
                 onTarget: chooseTarget,
+                dragContext: `${experimentMode}:${status?.revision}:${state.mode}`,
+                onDragBody: canDragLeader ? (vehicleId: string, point: Point) => leaderCommand(
+                  "simulation-leader-drag", { vehicleId, ...point, running: state.mode === "running" },
+                ) : undefined,
               }}
               sceneLabel={realMode ? "动捕场景" : "仿真场景"}
               frameLabel={worldFrame}
@@ -664,7 +695,7 @@ export default function App() {
                 {pickMode && body && (
                   <div className="map-pick-hint">
                     <Crosshair size={14} />
-                    点击场地，为 {body.id} 选择目标点
+                    点击地图，为 {body.id} 选择目标点
                   </div>
                 )}
                 {presetPreview && (
@@ -674,8 +705,8 @@ export default function App() {
                   </div>
                 )}
               </>}
-              controls={realMode && device.available && device.status?.connected && (
-                <div className="mocap-recording-toolbar" role="group" aria-label="动捕录制">
+              controls={device.available && device.status?.connected && (
+                <div className="mocap-recording-toolbar" role="group" aria-label={`${recordingSource}录制`}>
                   <fieldset className="recording-fields" disabled={device.busy || Boolean(device.status.recordingId)}>
                     <label>录制文件名
                       <input type="text" maxLength={64} placeholder="poses.csv"
@@ -683,9 +714,10 @@ export default function App() {
                         onChange={(event) => setRecordingFileName(event.target.value)} />
                     </label>
                     <label>保存路径
-                      <select value={destination.id} title={destination.path}
+                      <select value={destinationId} title={activeRecording?.path ?? destination?.path}
                         onChange={(event) => setRecordingDestination(event.target.value)}>
                         {destinations.map((item) => <option key={item.id} value={item.id}>{item.path}</option>)}
+                        <option value="custom">自定义目录…</option>
                       </select>
                     </label>
                     <label>录制帧率
@@ -694,22 +726,31 @@ export default function App() {
                           <option key={rate} value={rate}>{rate} Hz</option>)}
                       </select>
                     </label>
+                    {customDestination && <label className="recording-custom-directory">自定义保存目录
+                      <input type="text" value={activeRecording?.path ?? recordingDirectory}
+                        title={activeRecording?.path ?? recordingDirectory}
+                        placeholder="输入本机绝对路径，支持 ~/"
+                        autoComplete="off" spellCheck={false}
+                        onChange={(event) => setRecordingDirectory(event.target.value)} />
+                    </label>}
                   </fieldset>
                   <div className="recording-actions">
                     <button type="button" className={`button ${device.status.recordingId ? "secondary" : "primary"}`}
-                      disabled={device.busy || device.status.recordingStopping}
+                      disabled={device.busy || device.status.recordingStopping
+                        || (!device.status.recordingId && customDestination && !recordingDirectory.trim())}
                       onClick={() => {
                         if (device.status?.recordingId) void device.command("stop_recording");
                         else void device.command("start_recording", {
-                          fileName: recordingFileName, destination: destination.id, sampleHz,
+                          fileName: recordingFileName, sampleHz, destination: destinationId,
+                          ...(customDestination ? { destinationPath: recordingDirectory.trim() } : {}),
                         });
                       }}>
                       {device.status.recordingId ? <Square size={14} aria-hidden="true" /> : <Circle size={14} aria-hidden="true" />}
-                      {device.status.recordingStopping ? "正在保存…" : device.status.recordingId ? "停止录制" : "开始动捕录制"}
+                      {device.status.recordingStopping ? "正在保存…" : device.status.recordingId ? "停止录制" : `开始${recordingSource}录制`}
                     </button>
                     {device.status.recordingId ? (
                       <span className="recording-live" role="status">
-                        {device.status.recordingStopping ? "正在保存录制" : "正在录制动捕位姿"}
+                        {device.status.recordingStopping ? "正在保存录制" : `正在录制${recordingSource}位姿`}
                       </span>
                     ) : device.status.lastRecordingId && (
                       <button type="button" className="button secondary" disabled={replayLocked}
@@ -722,12 +763,24 @@ export default function App() {
                   {device.status.recordingError && (
                     <p className="recording-error" role="alert">
                       <ShieldAlert size={15} aria-hidden="true" />
-                      动捕录制失败：{device.status.recordingError}
+                      {recordingSource}录制失败：{device.status.recordingError}
                     </p>
                   )}
                 </div>
               )}
             >
+              {showLeaderControls && <SimulationLeaderControls
+                key={`${status?.revision}:${body?.id}`}
+                enabled={leaderFollowing} idle={idle} locked={!canEditLeaders}
+                vehicleId={body?.id ?? ""}
+                input={body ? status?.simulationLeaders?.[body.id] : undefined}
+                onEnable={(enabled) => {
+                  if (enabled) setPickMode(false);
+                  void leaderCommand("simulation-leader-following", { enabled });
+                }}
+                onVelocity={(velocity) => void leaderCommand("simulation-leader-velocity", { vehicleId: body?.id, velocity })}
+                onClear={() => void leaderCommand("simulation-leader-clear", { vehicleId: body?.id })}
+              />}
               {(!realMode || status?.connected || panelTab === "presets" || keepExecutionVisible || pickMode || target) && (
                 <div className={`target-toolbar ${target ? "has-target" : ""}`}>
                   <div>
@@ -741,7 +794,7 @@ export default function App() {
                       <span>
                         {target
                           ? "位置反馈闭环 · 沿用现有避障配置，无路径规划"
-                          : "选中刚体，在场地内设置目标位置"}
+                          : "选中刚体，在地图上设置目标位置"}
                       </span>
                     </div>
                   </div>
@@ -934,7 +987,7 @@ export default function App() {
                   }}
                 >
                   <Play size={14} fill="currentColor" />
-                  {realMode ? "启动真实实验" : "启动仿真实验"}
+                  {realMode ? "启动真实实验" : numerical ? "启动纯数值仿真" : "启动平台仿真"}
                 </button>
                 <button
                   className="button secondary stop-button"
@@ -1035,21 +1088,20 @@ export default function App() {
                               {position.vehicleId}
                             </span>
                             {(["x", "y"] as const).map((axis) => (
-                              <input
+                              <NumericInput
                                 aria-label={`${position.vehicleId} 初始 ${axis.toUpperCase()}`}
                                 key={axis}
-                                type="number"
-                                min={-arenaLimits[axis]}
-                                max={arenaLimits[axis]}
+                                min={realMode ? -arenaLimits[axis] : undefined}
+                                max={realMode ? arenaLimits[axis] : undefined}
                                 step="0.05"
                                 value={position[axis]}
-                                onChange={(e) =>
+                                onValueChange={(value) =>
                                   editPreset({
                                     positions: preset.positions.map((p) =>
                                       p.vehicleId === position.vehicleId
                                         ? {
                                             ...p,
-                                            [axis]: Number(e.target.value),
+                                            [axis]: value ?? position[axis],
                                           }
                                         : p,
                                     ),
@@ -1064,8 +1116,7 @@ export default function App() {
                         <MapPin size={14} />
                         <span>
                           恢复 XY 位置；不要求最终朝向。
-                          <br />
-                          场地坐标范围为 X ±{arenaLimits.x} m、Y ±{arenaLimits.y} m。
+                          {realMode && <><br />场地坐标范围为 X ±{arenaLimits.x} m、Y ±{arenaLimits.y} m。</>}
                         </span>
                       </div>
                       <div className="switch-row">
@@ -1165,12 +1216,12 @@ export default function App() {
             </div>
             <div>
               <p>
-                仿真实验与真实实验共用 Python 实验配置和控制循环。仿真通过底盘运动学回传位姿和速度，
+                纯数值仿真按避障处理后的平面速度更新位置，默认无统一速度上限。平台仿真通过地面车底盘模型回传位姿和速度。
                 真实实验通过 ROS 动捕获取反馈，通过 UDP 下发轮指令。
               </p>
               <ol>
                 <li>选择 Python 实验配置，编辑参数后点击“校验并应用实验配置”。</li>
-                <li>启动仿真实验，观察轨迹、拓扑和期望构型。</li>
+                <li>启动所选仿真，观察轨迹、拓扑和期望构型。</li>
                 <li>选择实验车辆后可在地图上设置移动目标，或在初始位置面板执行同步复位。</li>
                 <li>切换到真实实验后连接动捕。开始编队时点击“启动真实实验”。点选移动和初始位置复位仅检查目标车辆。</li>
               </ol>

@@ -509,6 +509,118 @@ class FreshMocapTests(unittest.TestCase):
 
 
 class SimulationRuntimeTests(unittest.TestCase):
+    def test_numerical_run_ignores_platform_duration_without_overwriting_it(self):
+        runtime = memory_runtime(experiment_mode="numerical")
+        self.addCleanup(runtime.close)
+        runtime.request("configure", {"module": "bearing_three", "config": {"runtime": {"duration_s": 0.1}}})
+        runtime.request("start", client="operator")
+        eventually(lambda: runtime.status()["elapsed"] > 0.2)
+        self.assertTrue(runtime.status()["armed"])
+        self.assertIsNone(runtime.loop.duration_s)
+        runtime.request("stop")
+        for mode in ("simulation", "real"):
+            runtime.request("switch-experiment", {"mode": mode})
+            if mode == "real":
+                runtime.request("connect")
+            runtime.request("start", client="operator")
+            eventually(lambda: not runtime.status()["armed"])
+            self.assertEqual(runtime.status()["mode"], "idle")
+            self.assertEqual(runtime.config.runtime.duration_s, 0.1)
+
+    def test_numerical_speed_is_independent_of_platform_limit(self):
+        runtime = memory_runtime(module="subspace_two_y", experiment_mode="numerical")
+        self.addCleanup(runtime.close)
+        limit = runtime.config.runtime.command_speed_limit_mps
+        initial = runtime.status()["bodies"][0]
+        target = {"vehicleId": initial["id"], "x": initial["x"] + 2, "y": initial["y"]}
+        for action in ("start", "move", "reset"):
+            payload = {} if action == "start" else {"frame": "world", "targets": [target]}
+            runtime.request(action, payload, "operator")
+            telemetry = runtime.loop.telemetry
+            eventually(lambda: len(telemetry.frames) >= 2)
+            runtime.request("stop")
+            state = telemetry.frames[1].snapshot.states[initial["id"]]
+            self.assertGreater(math.hypot(state.vx, state.vy), limit, action)
+        for mode in ("simulation", "real"):
+            runtime.request("switch-experiment", {"mode": mode})
+            if mode == "real":
+                runtime.request("connect")
+            runtime.request("start", client="operator")
+            self.assertEqual(runtime.loop.planner.command_speed_limit_mps, limit)
+            self.assertEqual(runtime.loop.velocity_filter.command_speed_limit_mps, limit)
+            runtime.request("stop")
+
+    def test_numerical_mode_integrates_final_velocity_without_chassis(self):
+        runtime = memory_runtime(experiment_mode="simulation")
+        self.addCleanup(runtime.close)
+        initial = runtime.request("switch-experiment", {"mode": "numerical"})
+        self.assertEqual(initial["experimentMode"], "numerical")
+        with self.assertRaises(ValueError):
+            runtime.request("start", client="operator", experiment_mode="simulation")
+        with patch("swarm.web_bridge.runtime.build_actuators", side_effect=AssertionError):
+            runtime.request("start", client="operator", experiment_mode="numerical")
+            telemetry = runtime.loop.telemetry
+            eventually(lambda: len(telemetry.frames) >= 4)
+            runtime.request("stop")
+        self.assertTrue(any(command.vy for command in telemetry.frames[0].planner.commands.values()))
+        for frame, following in zip(telemetry.frames, telemetry.frames[1:]):
+            for name, command in frame.planner.commands.items():
+                previous = frame.snapshot.states[name]
+                state = following.snapshot.states[name]
+                self.assertEqual((state.vx, state.vy), (command.vx, command.vy))
+                self.assertAlmostEqual(state.x, previous.x + command.vx * frame.dt)
+                self.assertAlmostEqual(state.y, previous.y + command.vy * frame.dt)
+                self.assertEqual(state.yaw, previous.yaw)
+        self.assertTrue(all(body["vx"] == body["vy"] == 0 for body in runtime.status()["bodies"]))
+        runtime.request("switch-experiment", {"mode": "real"})
+        self.assertFalse(runtime.status()["connected"])
+
+    def test_subspace_simulation_leaders_bypass_feedback_and_followers_keep_leader_edges(self):
+        runtime = memory_runtime(module="subspace_two_y", experiment_mode="simulation")
+        self.addCleanup(runtime.close)
+        initial = runtime.status()
+        leader, follower = (body["id"] for body in initial["bodies"])
+        original_control = runtime.config.subspace_control
+
+        def command(action, **payload):
+            return runtime.request(action, dict(revision=initial["revision"], **payload), "operator", "simulation")
+
+        command("simulation-leader-following", enabled=True)
+        dragged = command("simulation-leader-drag", vehicleId=leader, x=-0.45, y=0.25, running=False)
+        self.assertEqual(dragged["simulationLeaders"], {leader: None})
+        self.assertEqual(dragged["bodies"][0]["role"], "leader")
+        self.assertEqual(dragged["bodies"][0]["y"], 0.25)
+        command("start")
+        telemetry = runtime.loop.telemetry
+        eventually(lambda: bool(telemetry.frames))
+        frame = telemetry.frames[0]
+        self.assertIsNone(telemetry.config.subspace_control.modes)
+        self.assertEqual(telemetry.config.subspace_control.coefficients, ())
+        self.assertIs(runtime.config.subspace_control, original_control)
+        self.assertLess(frame.planner.commands[follower].vx, 0.0)
+        self.assertEqual(frame.planner.commands[follower].vy, 0.0)
+        self.assertGreater(frame.nominal_planner.commands[leader].vx, 0.0)
+        self.assertEqual(frame.planner.commands[leader].vx, 0.0)
+        self.assertEqual(frame.actuations[leader].platform, "simulation_leader")
+        self.assertTrue(frame.planner.subspace_samples[0].active)
+
+        vy = {"$time_function": {"kind": "segments", "repeat_s": None, "segments": [
+            {"start_s": 0, "end_s": None, "value": 0.11, "ramp_s": 0, "curve": "step"},
+        ]}}
+        command("simulation-leader-velocity", vehicleId=leader, velocity=[0.04, vy])
+        eventually(lambda: runtime.status()["bodies"][0]["y"] > 0.255)
+        moving = runtime.status()["bodies"][0]
+        self.assertEqual((moving["vx"], moving["vy"]), (0.04, 0.11))
+        self.assertGreater(moving["x"], -0.45)
+
+        command("simulation-leader-drag", vehicleId=leader, x=-0.3, y=-0.2, running=True)
+        eventually(lambda: telemetry.frames[-1].snapshot.states[leader].y == -0.2)
+        self.assertEqual(telemetry.frames[-1].planner.commands[leader].vy, 0.0)
+        command("simulation-leader-clear", vehicleId=leader)
+        eventually(lambda: not telemetry.frames[-1].planner.commands[leader].is_leader)
+        self.assertEqual(runtime.status()["bodies"][0]["role"], "follower")
+        command("stop")
+
     def test_reset_enables_car_avoidance_and_disables_live_plot_and_trails(self):
         runtime = memory_runtime(experiment_mode="simulation")
         self.addCleanup(runtime.close)
@@ -556,6 +668,64 @@ class SimulationRuntimeTests(unittest.TestCase):
                 self.assertAlmostEqual(runtime.status()["bodies"][0]["x"], target, delta=POSITION_TOLERANCE_M)
                 self.assertEqual(runtime.status()["bodies"][0]["vx"], 0.0)
                 self.assertFalse(runtime.status()["armed"])
+
+
+    def test_saves_only_explicit_recordings_and_replays_motion(self):
+        with TemporaryDirectory() as root:
+            config = configure("bearing_three")
+            telemetry = replace(config.runtime.telemetry, record_root=root, live_plot_enabled=False)
+            self.assertTrue(telemetry.record_enabled)
+            config = replace(config, runtime=replace(config.runtime, telemetry=telemetry))
+            archive = Path(root) / "archive"
+            with patch("swarm.web_bridge.runtime.configure", return_value=config):
+                runtime = DeviceRuntime(experiment_mode="simulation", recording_dirs=(archive,))
+            try:
+                self._verify_simulation_recording(runtime, Path(root), archive)
+            finally:
+                runtime.close()
+
+    def _verify_simulation_recording(self, runtime, root, archive):
+        def command(action, **payload):
+            return runtime.request(action, payload, "operator", "simulation")
+
+        command("start")
+        eventually(lambda: runtime.status()["elapsed"] > 0)
+        command("stop")
+        self.assertEqual(list(root.iterdir()), [])
+
+        state = command("start_recording", fileName="仿真轨迹", destination="archive-1", sampleHz=30)
+        run_id = state["recordingId"]
+        library = runtime.recording_library
+        self.assertEqual(state["activeRecording"]["fileName"], "仿真轨迹.csv")
+        output = archive / run_id / "仿真轨迹.csv"
+        eventually(lambda: output.exists() and output.stat().st_size > 0)
+        initial_size = output.stat().st_size
+        self.assertEqual(library.list(run_id), [])
+        initial = runtime.status()["bodies"][1]
+        command("start")
+        eventually(lambda: math.hypot(runtime.status()["bodies"][1]["x"] - initial["x"],
+                                      runtime.status()["bodies"][1]["y"] - initial["y"]) > 0.005)
+        command("stop")
+        self.assertEqual(runtime.status()["recordingId"], run_id)
+        eventually(lambda: output.stat().st_size > initial_size)
+        command("stop_recording")
+        eventually(lambda: runtime.status()["lastRecordingId"] == run_id)
+        self.assertEqual(list(root.iterdir()), [archive])
+
+        replay = library.read(run_id, None)
+        metadata = replay["metadata"]
+        self.assertEqual(metadata["streams"][0]["source"], "simulation")
+        self.assertEqual(metadata["sample_hz"], 30)
+        self.assertNotIn("ros_version", metadata)
+        poses = [sample for sample in replay["samples"] if sample[1] == initial["id"]]
+        self.assertTrue(all(pose[2] == "world" for pose in poses))
+        self.assertGreater(len({tuple(pose[3:]) for pose in poses}), 1)
+        self.assertEqual(library.list(None)[0]["run_id"], run_id)
+
+        imported_id = library.import_recording(metadata, output.name, output.read_text(encoding="utf-8"))
+        imported = library.read(imported_id, None)
+        self.assertEqual(imported["metadata"]["streams"][0]["source"], "simulation")
+        self.assertEqual(imported["samples"], replay["samples"])
 
 
 class HttpContractTests(unittest.TestCase):
@@ -678,6 +848,42 @@ class HttpContractTests(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(replay["metadata"]["sample_hz"], 30)
             self.assertTrue(replay["samples"])
+
+    def test_custom_recording_directory_is_created_and_reopened_by_replay(self):
+        _, session = self.request("GET", "/api/session")
+        headers = {"X-Swarm-Token": session["token"], "X-Swarm-Client": "operator"}
+        with TemporaryDirectory() as temporary:
+            record_root = Path(temporary) / "runs"
+            custom = Path(temporary) / "实验归档" / "当天数据"
+            self.runtime.recording_library = RecordingLibrary(record_root)
+            self.assertEqual(self.request("POST", "/api/command", {"action": "connect"}, **headers)[0], 200)
+
+            def record(**options):
+                return self.request("POST", "/api/command", {"action": "start_recording", **options}, **headers)
+
+            self.assertEqual(record(destinationPath="relative/path")[0], 409)
+            self.assertEqual(record(destination="default", destinationPath=str(custom))[0], 409)
+            self.assertFalse(custom.exists())
+            code, state = record(destination="custom", destinationPath=str(custom), fileName="track")
+            self.assertEqual(code, 200, state)
+            run_id = state["recordingId"]
+            output = custom / run_id / "track.csv"
+            self.assertEqual(state["activeRecording"]["path"], str(custom))
+            eventually(lambda: output.exists() and output.stat().st_size > 0)
+            self.assertEqual(record(destinationPath=str(custom.parent))[0], 409)
+            self.request("POST", "/api/command", {"action": "stop_recording"}, **headers)
+            eventually(lambda: self.runtime.status()["lastRecordingId"] == run_id)
+
+            reopened = RecordingLibrary(record_root)
+            self.assertIn(custom, reopened.destinations.values())
+            code, replay = self.request("GET", "/api/recordings/" + run_id)
+            self.assertEqual(code, 200, replay)
+            self.assertTrue(replay["samples"])
+            self.assertEqual(reopened.read(run_id, None), replay)
+
+            self.assertEqual(record(destinationPath=str(output))[0], 200)
+            eventually(lambda: "无法在所选目录创建录制" in self.runtime.status()["recordingError"])
+            self.assertNotIn(output, self.runtime.recording_library.destinations.values())
 
     def test_save_config_persists_python_without_applying_it(self):
         _, session = self.request("GET", "/api/session")

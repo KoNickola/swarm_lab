@@ -1724,6 +1724,88 @@ h1 {
 .real-field {
   margin-top: var(--space-md);
 }
+.control-formula {
+  min-width: 0;
+  margin-top: var(--space-sm);
+  padding: var(--space-sm);
+  border: var(--rule-thin) solid var(--color-rule);
+  background: var(--color-paper-2);
+}
+.control-formula h4,
+.real-parameter-content .control-formula h4 {
+  margin: 0 0 var(--space-sm);
+  color: var(--color-ink);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.control-formula-equations,
+.control-formula-notes {
+  margin: 0;
+}
+.control-formula-equations > div {
+  padding: var(--space-xs);
+  border-top: var(--rule-thin) solid var(--color-rule);
+}
+.control-formula-equations > .control-formula-primary {
+  border-color: var(--color-accent);
+  background: var(--color-accent-surface);
+}
+.control-formula-equations dt {
+  margin-bottom: var(--space-2xs);
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+}
+.control-formula-primary dt {
+  color: var(--color-accent);
+}
+.control-formula-equations dd {
+  margin: 0;
+  overflow-x: auto;
+  padding-bottom: var(--space-2xs);
+}
+.control-formula-equations math {
+  width: max-content;
+  color: var(--color-ink);
+  font-family: math, "Cambria Math", "STIX Two Math", "DejaVu Serif", serif;
+  font-size: 1.125rem;
+}
+.control-formula-notes {
+  display: grid;
+  gap: var(--space-2xs);
+  padding-top: var(--space-sm);
+}
+.control-formula-notes > div {
+  display: grid;
+  grid-template-columns: minmax(4.75rem, max-content) minmax(0, 1fr);
+  gap: var(--space-xs);
+  align-items: baseline;
+}
+.control-formula-notes dt {
+  color: var(--color-ink);
+  font-family: math, "Cambria Math", "STIX Two Math", "DejaVu Serif", serif;
+  font-size: var(--text-sm);
+}
+.control-formula-notes dd,
+.control-formula-detail {
+  margin: 0;
+  color: var(--color-ink-2);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+.control-formula-detail {
+  margin-top: var(--space-xs);
+}
+@media (max-width: 360px) {
+  .control-formula {
+    padding: var(--space-xs);
+  }
+  .control-formula-equations > div {
+    padding-inline: var(--space-2xs);
+  }
+  .control-formula-equations math {
+    font-size: 1rem;
+  }
+}
 .real-config-name {
   font-size: var(--text-xs);
   line-height: 1.8;
@@ -2001,6 +2083,65 @@ h1 {
   display: grid;
   gap: var(--space-sm);
   min-width: 0;
+}
+.time-function-select select {
+  min-height: max(44px, var(--control-height));
+  padding-inline-end: var(--space-xl);
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+.time-function-select > svg {
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+@media (hover: hover) {
+  .time-function-select select:not(:disabled):hover {
+    background-color: var(--color-paper-2);
+  }
+}
+.time-function-select select:not(:disabled):active {
+  background-color: var(--color-paper-3);
+}
+.time-function-select select[aria-invalid="true"] {
+  border-color: var(--color-error);
+}
+.time-function-select select:disabled {
+  color: var(--color-muted);
+  cursor: not-allowed;
+}
+.simulation-leader-controls {
+  display: grid;
+  gap: var(--space-xs);
+  padding: var(--space-sm) var(--space-md);
+  border-top: var(--rule-thin) solid var(--color-rule);
+}
+.simulation-leader-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+:is(.simulation-leader-actions, .task-motion-editor .real-parameter-content) > .real-check-field {
+  padding-inline: var(--space-sm);
+  border: var(--rule-thin) solid var(--color-control-rule);
+  border-radius: var(--radius-control);
+  background: var(--color-control);
+}
+:is(.simulation-leader-actions, .task-motion-editor) .real-check-field:has(input:not(:disabled)) {
+  cursor: pointer;
+}
+:is(.simulation-leader-actions, .task-motion-editor .real-parameter-content) > .real-check-field:has(input:checked) {
+  border-color: var(--color-accent);
+  background: var(--color-accent-surface);
+}
+@media (hover: hover) {
+  :is(.simulation-leader-actions, .task-motion-editor .real-parameter-content) > .real-check-field:has(input:not(:disabled)):hover {
+    border-color: var(--color-accent);
+  }
+}
+.simulation-leader-controls > p {
+  margin: 0;
 }
 .time-mode,
 .time-segment {

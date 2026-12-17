@@ -1,5 +1,13 @@
 import { expect, test } from "@playwright/test";
 
+// These scenarios exercise the chassis model regardless of the startup mode.
+test.beforeEach(async ({ page }) => {
+  await page.goto("/");
+  const platform = page.getByRole("button", { name: "平台仿真", exact: true });
+  await platform.click();
+  await expect(platform).toHaveAttribute("aria-pressed", "true");
+});
+
 test.beforeEach(async ({ request }) => {
   const { token } = await (await request.get("/api/session")).json();
   const response = await request.post("/api/configure", {
@@ -21,11 +29,11 @@ test("桌面地图、仿真运行、停止及急停锁定", async ({ page }) => 
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "实验工作台" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "仿真实验", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("button", { name: "平台仿真", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(
     page.getByRole("button", { name: "地图选择 car3", exact: true }),
   ).toBeVisible();
-  await expect(page.getByText("场地 5.0 × 4.0 m", { exact: true })).toBeVisible();
+  await expect(page.getByText("场地 5.0 × 4.0 m", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "3D", exact: true }).click();
   await expect(page.getByText("SPATIAL XYZ")).toBeVisible();
   await page.getByRole("button", { name: "放大地图", exact: true }).click();
@@ -167,7 +175,7 @@ test("切换至真实实验时保留已应用的配置和位置方案", async ({
     await page.getByRole("tab", { name: "实验配置", exact: true }).click();
     await expect(module).toHaveValue("switch_subspace_six_line");
   } finally {
-    await page.getByRole("button", { name: "仿真实验", exact: true }).click();
+    await page.getByRole("button", { name: "平台仿真", exact: true }).click();
   }
   await expect(page.locator(".body-card")).toHaveCount(6);
 });

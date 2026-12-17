@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Download, Save, Upload } from "lucide-react";
 import type { DeviceSession, RealConfig } from "./deviceSession";
+import { FormationFormula } from "./ControlFormula";
 import RealParameterGroups from "./RealParameterGroups";
+import NumericInput from "./NumericInput";
 import { taskMotionErrors } from "./taskMotion";
 import { changeBearingRole, hasBearingRoles } from "./configRoles";
 import {
@@ -285,6 +287,7 @@ export default function DeviceConfigPanel({
                 )}
               </select>
             </label>
+            <FormationFormula config={config} />
             <label className="field real-field">
               <span>
                 {config.algorithm === "subspace"
@@ -293,9 +296,8 @@ export default function DeviceConfigPanel({
                     ? "投影反馈增益"
                     : "编队比例增益 kp"}
               </span>
-              <input
+              <NumericInput
                 aria-label="编队反馈增益"
-                type="number"
                 min="0"
                 step="0.1"
                 disabled={locked}
@@ -306,7 +308,7 @@ export default function DeviceConfigPanel({
                       ? (config.formation_control?.projection_k_p ?? 0)
                       : (config.formation_control?.k_p ?? 0)
                 }
-                onChange={(event) =>
+                onValueChange={(value) =>
                   edit(
                     config.algorithm === "subspace"
                       ? "subspace_control"
@@ -316,7 +318,7 @@ export default function DeviceConfigPanel({
                       : config.algorithm === "bearing_projection"
                         ? "projection_k_p"
                         : "k_p",
-                    Number(event.target.value),
+                    value,
                   )
                 }
               />
@@ -324,36 +326,38 @@ export default function DeviceConfigPanel({
             <div className="field-grid">
               <label className="field">
                 <span>控制频率 / Hz</span>
-                <input
+                <NumericInput
                   aria-label="控制频率"
-                  type="number"
                   min="1"
                   max="200"
                   disabled={locked}
                   value={config.runtime.control_hz}
-                  onChange={(e) =>
-                    edit("runtime", "control_hz", Number(e.target.value))
+                  onValueChange={(value) =>
+                    edit("runtime", "control_hz", value)
                   }
                 />
               </label>
               <label className="field">
                 <span>速度上限 / m/s</span>
-                <input
-                  aria-label="速度上限"
-                  type="number"
-                  min="0.01"
-                  max="0.3"
-                  step="0.01"
-                  disabled={locked}
-                  value={config.runtime.command_speed_limit_mps}
-                  onChange={(e) =>
-                    edit(
-                      "runtime",
-                      "command_speed_limit_mps",
-                      Number(e.target.value),
-                    )
-                  }
-                />
+                {status?.experimentMode === "numerical" ? (
+                  <input aria-label="速度上限" value="无限制" readOnly />
+                ) : (
+                  <NumericInput
+                    aria-label="速度上限"
+                    min="0.01"
+                    max="0.3"
+                    step="0.01"
+                    disabled={locked}
+                    value={config.runtime.command_speed_limit_mps}
+                    onValueChange={(value) =>
+                      edit(
+                        "runtime",
+                        "command_speed_limit_mps",
+                        value,
+                      )
+                    }
+                  />
+                )}
               </label>
             </div>
             <label className="field real-field">
@@ -376,6 +380,7 @@ export default function DeviceConfigPanel({
               </select>
             </label>
             <RealParameterGroups
+              numerical={status?.experimentMode === "numerical"}
               configModule={module}
               config={config}
               locked={locked}

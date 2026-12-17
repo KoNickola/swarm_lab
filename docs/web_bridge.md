@@ -1,6 +1,6 @@
 # 网页与真实实验接口
 
-工作台默认进入仿真实验。仿真实验和真实实验使用同一份已应用的 `ExperimentConfig`、规划器、控制循环、避障过滤和底盘控制器。切换模式时停止运动并释放控制权，保留内存中的实验配置。
+工作台默认进入纯数值仿真。纯数值仿真、平台仿真和真实实验共用已应用的 `ExperimentConfig`、规划器、控制循环和避障过滤。切换模式时停止运动并释放控制权，保留内存中的实验配置。
 
 ## 启动与连接
 
@@ -75,7 +75,8 @@ React / Three.js
   -> 原有 build_swarm_planner / ControlLoop
   -> 原有 ArtificialPotentialField / GroundVehicleActuator
   -> 原有底盘控制器
-      仿真实验 -> 虚拟底盘积分 -> 位姿、速度反馈
+      纯数值仿真 -> 平面速度直接积分 -> 位姿、速度反馈
+      平台仿真 -> 虚拟底盘积分 -> 位姿、速度反馈
       真实实验 -> UDP <front_left,front_right,rear_left,rear_right> -> ROS 动捕反馈
 ```
 
@@ -171,14 +172,17 @@ GET 响应与导出 JSON继续使用 `$time_function` 结构，支持重复应�
 输入仅在配置应用后生效，不自动连接或启动实车，Python 文件和原命令行入口保持原样。
 
 `runtime.telemetry` 保留原配置的记录、终端和独立绘图开关；无桌面环境可在 JSON 中将
-`live_plot_enabled` 设为 `false`。实验记录继续使用现有 recorder 与 `runs/` 格式；
-点选/复位记录放入 `CONFIG.name__positioning` 分组，避免混入编队实验。
+`live_plot_enabled` 设为 `false`。真实实验启用遥测保存时，点选和复位记录写入 `CONFIG.name__positioning` 分组。
 
-### 仿真底盘
+### 纯数值仿真
 
-仿真按配置顺序将车辆放在半径为 `min(0.6 m, 较短轴的半边长 / 2)` 的圆上，从负 X 轴逆时针排列，初始航向为零。进入仿真或在仿真中应用配置时初始化位姿。底盘按真实 UDP 的取整方式处理四个轮指令，并使用配置中的轮指令量程、速度上限及差速轮距换算。固定 0.08 s 的一阶轮速响应供运动学积分使用。每个周期将结果作为下一周期的平面位姿与速度反馈。模型包含差速、投影差速和麦克纳姆轮三种控制器对应的运动关系，未建模摩擦、车辆碰撞、动捕噪声和网络时延。仿真仍执行配置中的避障过滤、场地边界、时长和页面心跳停车。
+`numerical` 模式将智能体建模为平面单积分器。编队实验默认不限时，`runtime.duration_s` 仅在平台仿真和真实实验中生效。每周期使用同一份快照计算所有智能体的速度，按 `p[k+1] = p[k] + v[k] Δt` 更新位置。速度反馈等于该周期最终指令，航向保持不变。编队、点选移动与复位默认不应用 `runtime.command_speed_limit_mps`，保留避障、领航输入和算法内部约束，执行时跳过底盘 PID、轮指令换算和轮速响应。
 
-启用实验记录时，仿真编队和位置任务分别写入 `<实验名>__simulation` 与 `<实验名>__simulation__positioning` 分组。
+### 平台仿真（地面车底盘）
+
+仿真按配置顺序将车辆放在半径为 `min(0.6 m, 较短轴的半边长 / 2)` 的圆上，从负 X 轴逆时针排列，初始航向为零。进入仿真或在仿真中应用配置时初始化位姿。底盘按真实 UDP 的取整方式处理四个轮指令，并使用配置中的轮指令量程、速度上限及差速轮距换算。固定 0.08 s 的一阶轮速响应供运动学积分使用。每个周期将结果作为下一周期的平面位姿与速度反馈。模型包含差速、投影差速和麦克纳姆轮三种控制器对应的运动关系，未建模摩擦、车辆碰撞、动捕噪声和网络时延。两种仿真均隐藏场地边界，车辆和目标无场地范围限制，继续执行避障过滤、反馈有效性检查、时长和页面心跳停车。
+
+网页仿真的编队和位置任务均关闭自动遥测保存。手动录制使用与动捕相同的位姿 CSV 和 `manifest.json`，通过 `streams[].source` 标记为 `simulation` 或 `numerical`。默认目录为启动配置的 `runtime.telemetry.record_root/web_mocap`。保存路径可使用 `--recording-dir` 预设，或在网页中选择「自定义目录」后填写本机绝对路径。自定义目录索引保存在默认录制目录下的 `.destinations` 中，数据分析会读取这些目录。已有的仿真遥测轨迹仍可从数据分析打开。
 
 ## 位置任务与保护边界
 
@@ -195,7 +199,7 @@ GET 响应与导出 JSON继续使用 `$time_function` 结构，支持重复应�
 现有 UDP 协议没有底盘执行回执，`udpSent` 仅表示主机发送是否成功。软件急停和失联停车
 需要网络与底盘仍能接收停车指令，不能替代底盘侧看门狗或硬件急停。
 
-两个模式按车辆编号和 `--world-frame` 匹配初始位置方案。实车复位显示方案中与当前就绪车辆的交集及跳过的车辆。位置方案保存到 `swarm-lab-position-presets:v1`。首次读取时可载入既有实车位置和用户采集过的浏览器位置。数据按浏览器来源地址隔离。
+三种模式按车辆编号和 `--world-frame` 匹配初始位置方案。实车复位显示方案中与当前就绪车辆的交集及跳过的车辆。位置方案保存到 `swarm-lab-position-presets:v1`。首次读取时可载入既有实车位置和用户采集过的浏览器位置。数据按浏览器来源地址隔离。
 
 | 服务参数 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -203,7 +207,7 @@ GET 响应与导出 JSON继续使用 `$time_function` 结构，支持重复应�
 | `--config` | bearing_three | 初始 Python 配置模块 |
 | `--mocap-timeout` | 0.5 s | pose、twist 分别按接收时间过期；拒绝重复/倒退时间戳 |
 | `--lease-timeout` | 2.0 s | 当前控制页面心跳失联停车 |
-| `--arena-limit` | X ±2.5 m、Y ±2 m | 指定后将两轴的半边长设为同一值，应用于地图、点选目标与实验越界检查 |
+| `--arena-limit` | X ±2.5 m、Y ±2 m | 指定后将两轴的半边长设为同一值，用于地图显示、实车目标校验与实车越界检查 |
 | `--world-frame` | world | 仿真反馈、动捕位置任务及点选目标使用的世界坐标系 |
 
 页面每 400 ms 发送心跳，状态按请求完成后约 150 ms 再轮询；控制循环仍按 Python 配置运行。
@@ -225,7 +229,7 @@ GET 响应与导出 JSON继续使用 `$time_function` 结构，支持重复应�
 | `POST /api/heartbeat` | 控制页面心跳 |
 
 动捕自动发现请求使用 `{action:"connect", rosVersion, topicPrefix, discover:true}`。状态中的 `bodies` 是实验参与者，`mocap.bodies` 是实时发现的观测列表。
-写操作需发送 `Content-Type: application/json`、`X-Swarm-Token`、`X-Swarm-Client` 和 `X-Swarm-Mode`。最后一项为当前模式 `simulation` 或 `real`，旧请求省略时按 `real` 校验。切换请求使用 `{action:"switch-experiment", mode:"simulation"或"real"}`，请求头仍为切换前的模式。
+写操作需发送 `Content-Type: application/json`、`X-Swarm-Token`、`X-Swarm-Client` 和 `X-Swarm-Mode`。最后一项为当前模式 `simulation`、`numerical` 或 `real`，旧请求省略时按 `real` 校验。切换请求使用 `{action:"switch-experiment", mode:"simulation"、"numerical"或"real"}`，请求头仍为切换前的模式。
 位置请求为 `{action:"move"或"reset", frame:"<world-frame>", targets:[{vehicleId,x,y}]}`。启动与位置请求会为当前任务建立控制租约。可附带 `positioningVehicles: {车辆ID: {model, settings}}` 指定本次任务的独立型号与连接参数，适用于实车待机时。当前型号 `m5stack` 接收 `settings.address`，调用已有 UDP 单车控制器。旧请求的 `positioningAddresses` 继续按 M5stack 处理。未指定的车辆沿用已应用配置中的地址。位置任务只检查目标车辆反馈，并沿用当前的底盘、通信、PID 与场地设置。正式编队实验仍需全部配置车辆就绪。
 参数或运行条件不满足时返回带 `error` 的 4xx。
 

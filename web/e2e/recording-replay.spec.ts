@@ -23,11 +23,11 @@ test("动捕记录可从数据分析打开、播放和拖动", async ({ page }) 
   const dimensions = page.getByRole("group", { name: "地图维度" });
   await expect(dimensions.getByRole("button", { name: "2D", exact: true })).toHaveAttribute("aria-pressed", "true");
   const trails = page.getByRole("button", { name: "显示/隐藏轨迹" });
-  await expect(trails).toHaveAttribute("aria-pressed", "true");
-  await trails.click();
   await expect(trails).toHaveAttribute("aria-pressed", "false");
   await trails.click();
   await expect(trails).toHaveAttribute("aria-pressed", "true");
+  await trails.click();
+  await expect(trails).toHaveAttribute("aria-pressed", "false");
   await page.getByRole("button", { name: "数据分析", exact: true }).click();
   const view = page.getByRole("region", { name: "空间视图" });
   const controls = view.locator(".map-stage + .map-control-strip").getByRole("group", { name: "回放控制" });
@@ -43,7 +43,6 @@ test("动捕记录可从数据分析打开、播放和拖动", async ({ page }) 
   await expect(coordinateAxes.getByText("Z", { exact: true })).toBeVisible();
   await dimensions.getByRole("button", { name: "2D", exact: true }).click();
   await view.getByRole("button", { name: "地图图层" }).click();
-  await trails.click();
   await expect(view.getByRole("checkbox", { name: "运动轨迹" })).not.toBeChecked();
   await trails.click();
   await expect(view.getByRole("checkbox", { name: "运动轨迹" })).toBeChecked();

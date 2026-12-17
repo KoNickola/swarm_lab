@@ -90,6 +90,8 @@ export interface DeviceStatus {
   fault: string;
   leaseOwner: string | null;
   monitorOnly: boolean;
+  simulationLeaderFollowing?: boolean;
+  simulationLeaders?: Record<string, ModeCoefficient[] | null>;
   controlFeedbackProblem?: string;
   worldFrame: string;
   arenaLimit: number;
@@ -160,10 +162,10 @@ export function useDeviceSession() {
   const token = useRef("");
   const statusRef = useRef<DeviceStatus | null>(null);
   const pollEpoch = useRef(0);
-  const experimentMode = status?.experimentMode ?? "simulation";
+  const experimentMode = status?.experimentMode ?? "numerical";
 
   const acceptStatus = useCallback((next: DeviceStatus) => {
-    if (next.experimentMode !== "simulation" && next.experimentMode !== "real") {
+    if (!["simulation", "numerical", "real"].includes(next.experimentMode)) {
       throw new Error("本机实验服务版本不匹配，请重启网页服务");
     }
     const decorated = decorateStatus(next);
@@ -333,6 +335,7 @@ export function useDeviceSession() {
     error,
     available,
     busy: pending > 0,
+    ownsControl: status?.leaseOwner === client.current,
     command,
     configure,
     saveConfig,

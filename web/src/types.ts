@@ -1,5 +1,5 @@
 export type Algorithm = "bearing" | "bearing_projection" | "subspace";
-export type ExperimentMode = "simulation" | "real";
+export type ExperimentMode = "simulation" | "numerical" | "real";
 export type Mode =
   "idle" | "running" | "moving" | "resetting" | "estop" | "fault";
 export interface Point {

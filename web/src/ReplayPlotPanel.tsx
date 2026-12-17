@@ -29,7 +29,8 @@ export default function ReplayPlotPanel({ runId, frame, agents, time, sampleHz, 
   const defaultY = kind === "bearing" ? "error (deg)"
     : kind === "subspace_rms" ? "Normalized constraint error (RMS)"
     : kind === "subspace_edges" ? "Normalized constraint error" : "Y (m)";
-  const [at, setAt] = useState("");
+  const at = useRef<HTMLInputElement>(null);
+  const atDraft = useRef("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<{ url: string; name: string; format: string }>();
@@ -122,9 +123,15 @@ export default function ReplayPlotPanel({ runId, frame, agents, time, sampleHz, 
             <label>结束时间（秒）<input type="number" name="end_s" min="0" step="any" placeholder="记录终点" /></label>
             {kind === "state" && (
               <div className="plot-cursor">
-                <label>查看时刻（秒）<input type="number" name="at_s" min="0" step="any" value={at}
-                  placeholder="默认使用起始时间" onChange={(event) => setAt(event.target.value)} /></label>
-                <button type="button" className="button secondary" onClick={() => setAt(time.toFixed(6))}>填入当前回放时刻</button>
+                <label>查看时刻（秒）<input ref={at} type="number" name="at_s" min="0" step="any"
+                  defaultValue={atDraft.current} placeholder="默认使用起始时间"
+                  onChange={(event) => {
+                    if (!event.currentTarget.validity.badInput) atDraft.current = event.currentTarget.value;
+                  }} /></label>
+                <button type="button" className="button secondary" onClick={() => {
+                  atDraft.current = time.toFixed(6);
+                  if (at.current) at.current.value = atDraft.current;
+                }}>填入当前回放时刻</button>
               </div>
             )}
             {animated && <>

@@ -173,6 +173,36 @@ test("时间函数引用保留，切换闭环任务后可恢复原系数", async
   expect(mock.state.config.subspace_control.task_feedback).toBeNull();
 });
 
+test("数字编辑可清空零值并逐键输入小数和负数", async ({ page }) => {
+  const mock = await mockTasks(page);
+  await openTasks(page, "subspace_four_square");
+  await page.getByLabel("模态 1系数类型", { exact: true }).selectOption("fixed");
+  const coefficient = page.getByLabel("模态 1 固定系数", { exact: true });
+  await expect(coefficient).toHaveValue("0");
+  await coefficient.press("End");
+  await coefficient.press("Backspace");
+  await expect(coefficient).toHaveValue("");
+  await coefficient.pressSequentially("0.25");
+  await expect(coefficient).toHaveValue("0.25");
+
+  await coefficient.fill("0");
+  await coefficient.press("End");
+  await coefficient.pressSequentially(".125");
+  await expect(coefficient).toHaveValue("0.125");
+  await coefficient.press("ControlOrMeta+a");
+  await coefficient.pressSequentially("-0.05");
+  await expect(coefficient).toHaveValue("-0.05");
+  await coefficient.press("ControlOrMeta+a");
+  await coefficient.press("Backspace");
+  await expect(coefficient).toHaveValue("");
+  await coefficient.press("Tab");
+  await expect(coefficient).toHaveValue("-0.05");
+
+  await page.getByRole("button", { name: "校验并应用实验配置", exact: true }).click();
+  await expect.poll(() => mock.applied.length).toBe(1);
+  expect(mock.applied[0].config.subspace_control.coefficients[0]).toBe(-0.05);
+});
+
 test("分段时间函数校验、JSON 导入导出与闭环切换后仍可经 Bridge 应用", async ({ page }) => {
   const mock = await mockTasks(page);
   await openTasks(page, "subspace_four_square");

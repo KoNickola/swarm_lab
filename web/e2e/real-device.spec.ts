@@ -844,11 +844,53 @@ test("实验服务离线时不显示前端模拟设备且禁止启动", async ({
   await expect(page.getByRole("button", { name: "真实实验", exact: true })).toBeDisabled();
   await expect(page.getByRole("alert")).toContainText("适配服务离线");
   await expect(
-    page.getByRole("button", { name: "启动仿真实验", exact: true }),
+    page.getByRole("button", { name: "启动平台仿真", exact: true }),
   ).toBeDisabled();
   await expect(
     page.getByRole("button", { name: "地图选择 car3", exact: true }),
   ).toHaveCount(0);
+});
+
+test("公式随编队算法和向量模式更新，PID 公式随参数组展开", async ({ page }) => {
+  const mock = await mockDevice(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "真实实验", exact: true }).click();
+
+  const algorithm = page.getByLabel("控制算法", { exact: true });
+  const pi = page.getByRole("region", { name: "Bearing · 向量 PI 公式" });
+  await expect(pi.locator("math").first()).toHaveText("εij=gij−gij∗");
+  await page.getByText("编队算法参数", { exact: true }).click();
+  await page.getByLabel("Bearing 向量模式", { exact: true }).selectOption("bearing_based");
+  await expect(pi.locator("math").first()).toHaveText("εij=rij−rij∗");
+
+  await algorithm.selectOption("bearing_projection");
+  const projection = page.getByRole("region", { name: "Bearing · 投影矩阵公式" });
+  await expect(pi).toHaveCount(0);
+  await expect(projection.locator("math").nth(1)).toHaveText("Pij=I−gijgijT");
+  await expect(projection.locator("math").first()).toHaveText("εij=rij−rij∗");
+
+  await page.getByLabel("Python 实验配置", { exact: true }).selectOption("switch_subspace_six_line");
+  const subspace = page.getByRole("region", { name: "Subspace · 矩阵权公式" });
+  await expect(algorithm).toHaveValue("subspace");
+  await expect(subspace.locator("math").first()).toHaveText("εij=Aij(t)(pj−pi−bij)");
+  await expect(subspace.locator("math").last()).toContainText("Ziw(t)");
+
+  await page.getByText("底盘控制与 PID", { exact: true }).click();
+  const chassis = page.getByRole("region", { name: "底盘离散 PID 公式" });
+  await expect(chassis.locator("math").last()).toHaveText("un=Kpen+KiIn+KdDn");
+  const fraction = chassis.locator("mfrac");
+  await expect(fraction).toBeVisible();
+  expect(await fraction.evaluate((element) => {
+    const numerator = element.firstElementChild!.getBoundingClientRect();
+    const denominator = element.lastElementChild!.getBoundingClientRect();
+    return element.namespaceURI === "http://www.w3.org/1998/Math/MathML" &&
+      numerator.bottom < denominator.top;
+  })).toBe(true);
+  await expect(chassis).toContainText("滑动窗口");
+  await page.getByText("位置闭环 PID", { exact: true }).click();
+  await expect(page.getByRole("region", { name: "位置闭环离散 PID 公式" })).toBeVisible();
+  expect(mock.applied).toHaveLength(0);
+  expect(mock.commands).toHaveLength(0);
 });
 
 test("常用参数默认折叠并继承 Python 配置值", async ({ page }) => {
@@ -1023,6 +1065,12 @@ for (const width of [320, 375, 414, 768]) {
     await page.getByRole("button", { name: "真实实验", exact: true }).click();
     await page.getByRole("button", { name: "配置面板", exact: true }).click();
     await page.getByText("底盘控制与 PID", { exact: true }).click();
+    const formula = page.getByRole("region", { name: "底盘离散 PID 公式" });
+    await expect(formula.locator("mfrac")).toBeVisible();
+    expect(await formula.locator("math").evaluateAll((expressions) => expressions
+      .filter((expression) => expression.getBoundingClientRect().width > expression.parentElement!.clientWidth + 1)
+      .map((expression) => expression.textContent),
+    )).toEqual([]);
     const kp = page.getByLabel("底盘速度 PID Kp", { exact: true });
     await kp.fill("1.3");
     await expect(kp).toHaveValue("1.3");
@@ -1080,4 +1128,21 @@ test("录制卡片提交文件名、保存路径和帧率", async ({ page }) => 
   await recording.getByRole("button", { name: "开始动捕录制", exact: true }).click();
   await expect.poll(() => mock.commands.find((command) => command.action === "start_recording"))
     .toEqual({ action: "start_recording", fileName: "外部实验", destination: "archive-1", sampleHz: 30 });
+});
+
+test("保存路径只有默认选项时可直接输入自定义录制目录", async ({ page }) => {
+  const mock = await mockDevice(page);
+  Object.assign(mock.state, { connected: true, recordingOptions: {
+    defaultSampleHz: 20, sampleRates: [5, 10, 20, 30],
+    destinations: [{ id: "default", path: "/lab/runs/web_mocap" }],
+  } });
+  await page.goto("/");
+  const recording = page.getByRole("group", { name: "仿真录制", exact: true });
+  await recording.getByRole("combobox", { name: "保存路径", exact: true }).selectOption("custom");
+  const start = recording.getByRole("button", { name: "开始仿真录制", exact: true });
+  await expect(start).toBeDisabled();
+  await recording.getByRole("textbox", { name: "自定义保存目录", exact: true }).fill("/lab/实验归档/今日");
+  await start.click();
+  await expect.poll(() => mock.commands.find((command) => command.action === "start_recording"))
+    .toEqual({ action: "start_recording", fileName: "", destination: "custom", destinationPath: "/lab/实验归档/今日", sampleHz: 20 });
 });

@@ -1,7 +1,9 @@
 import type { ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import type { RealConfig } from "./deviceSession";
+import { PidFormula } from "./ControlFormula";
 import TaskMotionEditor from "./TaskMotionEditor";
+import NumericInput from "./NumericInput";
 
 type Path = (string | number)[];
 type FieldSpec = {
@@ -92,30 +94,27 @@ function Field({ config, locked, onEdit, ...spec }: Props & FieldSpec) {
             </option>
           ))}
         </select>
-      ) : (
-        <input
+      ) : type === "number" ? (
+        <NumericInput
           {...common}
-          type={type}
-          value={
-            typeof value === "number" || typeof value === "string" ? value : ""
-          }
+          value={typeof value === "number" ? value : null}
           min={spec.min}
           max={spec.max}
           step={spec.step ?? "any"}
+          nullable={spec.nullable}
           aria-invalid={invalid || undefined}
           placeholder={
             !known ? "配置中未定义" : spec.nullable ? "留空表示不限" : undefined
           }
-          onChange={(event) =>
-            onEdit(
-              spec.path,
-              type === "text"
-                ? event.target.value
-                : spec.nullable && event.target.value === ""
-                  ? null
-                  : Number(event.target.value),
-            )
-          }
+          onValueChange={(number) => onEdit(spec.path, number)}
+        />
+      ) : (
+        <input
+          {...common}
+          type="text"
+          value={typeof value === "string" ? value : ""}
+          placeholder={!known ? "配置中未定义" : undefined}
+          onChange={(event) => onEdit(spec.path, event.target.value)}
         />
       )}
     </label>
@@ -163,7 +162,7 @@ function PidFields({
   );
 }
 
-export default function RealParameterGroups(props: Props) {
+export default function RealParameterGroups({ numerical, ...props }: Props & { numerical: boolean }) {
   const { config } = props;
   const controller = config.ground_vehicle_control.controller_type;
   const pidKey =
@@ -226,14 +225,23 @@ export default function RealParameterGroups(props: Props) {
         其他常用参数按需展开，初值均来自所选 Python 配置；与完整 JSON 同步。
       </p>
       <Group title="实验运行">
-        <Field
-          {...props}
-          label="实验持续时长 / s"
-          path={["runtime", "duration_s"]}
-          min={0.001}
-          nullable
-        />
-        <p className="field-help">留空持续运行；配置时长仅作用于编队实验。</p>
+        {numerical ? (
+          <label className="field real-parameter-field">
+            <span>实验持续时长 / s</span>
+            <input aria-label="实验持续时长 / s" value="无限制" readOnly />
+          </label>
+        ) : (
+          <>
+            <Field
+              {...props}
+              label="实验持续时长 / s"
+              path={["runtime", "duration_s"]}
+              min={0.001}
+              nullable
+            />
+            <p className="field-help">留空持续运行。配置时长仅作用于编队实验。</p>
+          </>
+        )}
         {check(
           "反馈丢失停车（网页实验固定启用）",
           ["runtime", "stop_on_loss_of_mocap"],
@@ -334,6 +342,7 @@ export default function RealParameterGroups(props: Props) {
         <p className="field-help">
           当前 {controller} 控制器，仅展示该控制器实际使用的 PID。
         </p>
+        <PidFormula controller={controller} />
         {numeric("ground_vehicle_control", [
           ...(controller !== "mecanum"
             ? [{ key: "track_width_m", label: "底盘轨距 / m", min: 0.001 }]
@@ -380,8 +389,9 @@ export default function RealParameterGroups(props: Props) {
       </Group>
       <Group title="位置闭环 PID">
         <p className="field-help">
-          用于 Leader 位置参考及点选、复位的 XY 位置闭环；输出共享实验速度上限。
+          用于 Leader 位置参考及点选、复位的 XY 位置闭环；平台仿真和真实实验的输出共享实验速度上限。
         </p>
+        <PidFormula />
         <PidFields
           {...props}
           prefix="位置闭环 PID"
@@ -430,6 +440,9 @@ export default function RealParameterGroups(props: Props) {
           type="text"
           readOnly
         />
+        <p className="field-help">
+          网页仿真通过地图下方的录制栏保存位姿。「保存实验数据」适用于真实实验和 Python 命令行。
+        </p>
         <p className="field-help">
           独立绘图窗口需要服务端图形环境；关闭不影响网页地图。
         </p>
